@@ -1,13 +1,14 @@
 from flask import Blueprint, jsonify, request
 from app.utils.database import DatabaseManager
 from app.utils.valkey_manager import ValkeyManager
-from app.utils.security import limiter, handle_errors
+from app.utils.security import limiter, login_required, handle_errors
 
 valkey_manager = ValkeyManager()
 
 user_online_bp = Blueprint('/api/user/online', __name__)
 
 @user_online_bp.route('/api/user/online', methods=['GET'])
+@login_required
 @handle_errors
 @limiter.limit("60 per minute")
 def get_connected_users():

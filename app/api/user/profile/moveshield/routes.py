@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, request, session
 from app.utils.database import DatabaseManager
-from app.utils.security import csrf_required, limiter, login_required, handle_errors
+from app.utils.security import csrf_required, limiter, login_required, handle_errors, user_limit
 from app.utils.valkey_manager import ValkeyManager
 
 user_profile_moveshield_bp = Blueprint('/api/user/profile/moveshield/', __name__)
@@ -12,6 +12,7 @@ valkey_manager = ValkeyManager()
 @csrf_required
 @handle_errors
 @limiter.limit("1 per minute")
+@user_limit("1 per minute")
 def set_move_shield():
     payload = request.get_json(silent=True) or {}
     platform = payload.get('platform')
@@ -67,6 +68,7 @@ def set_move_shield():
 @csrf_required
 @handle_errors
 @limiter.limit("1 per minute")
+@user_limit("1 per minute")
 def remove_move_shield():
     payload = request.get_json(silent=True) or {}
     platform = payload.get('platform')

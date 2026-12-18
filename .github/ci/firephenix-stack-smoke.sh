@@ -111,7 +111,7 @@ docker compose -f "$workdir/docker-compose.ci.yml" up -d
 backend_port="$(docker compose -f "$workdir/docker-compose.ci.yml" port backend 5000 | awk -F: '{print $NF}')"
 edge_port="$(docker compose -f "$workdir/docker-compose.ci.yml" port edge 80 | awk -F: '{print $NF}')"
 
-for path in /api/auth/check /api/ranking/stats /api/ranking/top "/api/user/online?platform=discord"; do
+for path in /api/auth/check /api/ranking/stats /api/ranking/top; do
   response_file="$(mktemp)"
   error_file="$(mktemp)"
   ok=0

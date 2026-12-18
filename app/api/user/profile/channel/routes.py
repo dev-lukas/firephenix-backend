@@ -1,7 +1,7 @@
 from flask import Blueprint, jsonify, request, session
 from app.utils.database import DatabaseManager
 from app.utils.valkey_manager import ValkeyManager
-from app.utils.security import csrf_required, limiter, login_required, handle_errors
+from app.utils.security import csrf_required, limiter, login_required, handle_errors, user_limit
 
 valkey_manager = ValkeyManager()
 
@@ -12,6 +12,7 @@ user_profile_channel_bp = Blueprint('/api/user/profile/channel', __name__)
 @csrf_required
 @handle_errors
 @limiter.limit("3 per 10 minutes")
+@user_limit("3 per 10 minutes")
 def create_channel():
     payload = request.get_json(silent=True) or {}
     platform = payload.get('platform')
