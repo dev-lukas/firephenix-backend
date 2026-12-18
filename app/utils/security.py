@@ -1,3 +1,5 @@
+import ipaddress
+
 from flask import request, session, jsonify
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -10,8 +12,32 @@ from app.utils.logger import RankingLogger
 
 logging = RankingLogger(__name__).get_logger()
 
+def client_rate_key():
+    """Rate-limit key per client: IPv4 address, or the /64 for IPv6.
+
+    One IPv6 customer controls a whole /64, so keying on the full address
+    lets them rotate past every limit.
+    """
+    remote = get_remote_address()
+    try:
+        address = ipaddress.ip_address(remote)
+    except ValueError:
+        return remote
+    if address.version == 6:
+        if address.ipv4_mapped:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.ip_network((address, 64), strict=False))
+    return str(address)
+
+
+def steam_rate_key():
+    """Rate-limit key per logged-in Steam account (falls back to the client)."""
+    steam_id = session.get('steam_id')
+    return f"steam:{steam_id}" if steam_id else client_rate_key()
+
+
 limiter = Limiter(
-    get_remote_address,
+    client_rate_key,
     storage_uri=Config.LIMITER_STORAGE_URI,
     storage_options={
         "key_prefix": Config.LIMITER_KEY_PREFIX,
@@ -20,6 +46,11 @@ limiter = Limiter(
     strategy='fixed-window',
     default_limits=["60 per minute"]
 )
+
+def user_limit(limit_value):
+    """Limit per Steam account, on top of the per-client limit."""
+    return limiter.limit(limit_value, key_func=steam_rate_key)
+
 
 def login_required(f):
     @wraps(f)

@@ -1,8 +1,9 @@
 import secrets
 
 from flask import Blueprint, jsonify, request, session
+from limits import parse_many
 from app.utils.database import DatabaseManager
-from app.utils.security import csrf_required, limiter, login_required, generate_verification_code, handle_errors
+from app.utils.security import csrf_required, limiter, login_required, generate_verification_code, handle_errors, user_limit
 from app.utils.valkey_manager import ValkeyManager
 
 user_profile_verification_bp = Blueprint('/api/user/profile/verification/', __name__)
@@ -14,11 +15,26 @@ valkey_manager = ValkeyManager()
 # requesting a new code is itself rate limited and delivers a fresh code.
 MAX_VERIFICATION_ATTEMPTS = 5
 
+# Each code makes the bot message the target account, so cap how often any
+# one account can be messaged no matter who asks or from where.
+VERIFICATION_TARGET_LIMITS = parse_many("2 per 10 minutes; 6 per day")
+
+
+def target_may_be_messaged(platform, platform_id):
+    """Count one message against the target; False once its cap is reached."""
+    if not limiter.enabled:
+        return True
+    return all(
+        limiter.limiter.hit(limit, "verify-target", platform, str(platform_id))
+        for limit in VERIFICATION_TARGET_LIMITS
+    )
+
 @user_profile_verification_bp.route('/api/user/profile/verification/initiate', methods=['POST'])
 @login_required
 @csrf_required
 @handle_errors
 @limiter.limit("3 per 10 minutes")
+@user_limit("3 per 10 minutes")
 def initiate_verification():
     payload = request.get_json(silent=True) or {}
     platform = payload.get('platform')
@@ -50,6 +66,10 @@ def initiate_verification():
             'error': 'This account is already linked to another Steam profile'
         }), 400
 
+    if not target_may_be_messaged(platform, platform_id):
+        db.close()
+        return jsonify({'error': 'Zu viele Versuche. Bitte warte kurz und versuche es erneut.'}), 429
+
     verification_code = generate_verification_code()
 
     db.execute_query("""
@@ -74,6 +94,7 @@ def initiate_verification():
 @csrf_required
 @handle_errors
 @limiter.limit("3 per minute")
+@user_limit("3 per minute")
 def verify_code():
     payload = request.get_json(silent=True) or {}
     code = payload.get('code')
