@@ -1,12 +1,22 @@
 # auth/steam.py
 from flask import Blueprint, request, redirect, session, jsonify
 import requests
+import re
 import secrets
 from urllib.parse import urlencode
 from app.config import Config
 from app.utils.security import csrf_required, generate_csrf_token, limiter, handle_errors
 
 auth_bp = Blueprint('/api/auth', __name__)
+
+OPENID_NS = 'http://specs.openid.net/auth/2.0'
+STEAM_CLAIMED_ID = re.compile(r'https://steamcommunity\.com/openid/id/(\d{17})')
+REQUIRED_SIGNED_FIELDS = {'op_endpoint', 'claimed_id', 'identity', 'return_to', 'response_nonce'}
+
+
+def _return_to(state):
+    site_url = Config.SITE_URL.rstrip('/')
+    return f'{site_url}/api/auth/callback?{urlencode({"state": state})}'
 
 @auth_bp.route('/api/auth')
 @handle_errors
@@ -16,11 +26,11 @@ def steam_login():
     session['steam_openid_state'] = state
     site_url = Config.SITE_URL.rstrip('/')
     params = {
-        'openid.ns': 'http://specs.openid.net/auth/2.0',
+        'openid.ns': OPENID_NS,
         'openid.identity': 'http://specs.openid.net/auth/2.0/identifier_select',
         'openid.claimed_id': 'http://specs.openid.net/auth/2.0/identifier_select',
         'openid.mode': 'checkid_setup',
-        'openid.return_to': f'{site_url}/api/auth/callback?{urlencode({"state": state})}',
+        'openid.return_to': _return_to(state),
         'openid.realm': site_url
     }
     return redirect(f'{Config.STEAM_OPENID_URL}?{urlencode(params)}')
@@ -37,11 +47,23 @@ def steam_callback():
     if not signed or not claimed_id:
         return jsonify({'error': 'Invalid Steam login'}), 400
 
-    # The identity must be covered by the signature, otherwise an attacker could
-    # supply an arbitrary claimed_id alongside a valid signature over other
-    # fields and have check_authentication still report is_valid:true.
+    # Every field we rely on must be covered by the signature, otherwise an
+    # attacker could swap it next to a valid signature over other fields.
     signed_fields = set(signed.split(','))
-    if not {'claimed_id', 'identity'} <= signed_fields:
+    if not REQUIRED_SIGNED_FIELDS <= signed_fields:
+        return jsonify({'error': 'Invalid Steam login'}), 400
+
+    # Steam signs assertions for any relying party, so one issued for another
+    # site verifies fine. Only accept those issued for this login attempt.
+    if not secrets.compare_digest(request.args.get('openid.return_to', ''), _return_to(expected_state)):
+        return jsonify({'error': 'Invalid Steam login'}), 400
+    if request.args.get('openid.op_endpoint') != Config.STEAM_OPENID_URL:
+        return jsonify({'error': 'Invalid Steam login'}), 400
+    if request.args.get('openid.ns') != OPENID_NS:
+        return jsonify({'error': 'Invalid Steam login'}), 400
+
+    claimed_match = STEAM_CLAIMED_ID.fullmatch(claimed_id)
+    if not claimed_match or request.args.get('openid.identity') != claimed_id:
         return jsonify({'error': 'Invalid Steam login'}), 400
 
     params = {
@@ -62,9 +84,7 @@ def steam_callback():
     if not any(line.strip() == 'is_valid:true' for line in response.text.splitlines()):
         return jsonify({'error': 'Invalid Steam login'}), 401
 
-    steam_id = claimed_id.rstrip('/').split('/')[-1]
-    if not steam_id.isdigit():
-        return jsonify({'error': 'Invalid Steam login'}), 400
+    steam_id = claimed_match.group(1)
 
     session.clear()
     session.permanent = True
