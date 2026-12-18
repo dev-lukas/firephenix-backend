@@ -7,7 +7,7 @@ from app.utils.database import (
     get_ttt_season_reward_key,
     get_ttt_season_skin_unlockable_type,
 )
-from app.utils.security import csrf_required, limiter, login_required, handle_errors
+from app.utils.security import csrf_required, limiter, login_required, handle_errors, user_limit
 from app.utils.steam import steamid64_to_steam2
 from app.utils.valkey_manager import ValkeyManager
 
@@ -39,6 +39,7 @@ def ttt_error_response(payload: dict, status_code: int):
 @csrf_required
 @handle_errors
 @limiter.limit("5 per minute")
+@user_limit("5 per minute")
 def set_skin():
     payload = request.get_json(silent=True) or {}
     platform = payload.get('platform')

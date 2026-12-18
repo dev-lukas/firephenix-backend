@@ -3,6 +3,7 @@
 import json
 import unittest
 
+from . import harness
 from .harness import (
     IntegrationTestCase,
     seed_time,
@@ -77,6 +78,7 @@ class RankingApiTests(IntegrationTestCase):
         seed_user(self.db, discord_id="222", name="OfflineGuy")
         manager = ValkeyManager()
         manager.valkey.set("discord:online_users", json.dumps(["111"]), ex=30)
+        harness.login(self.client, "76561198012345678")
         try:
             response = self.client.get("/api/user/online?platform=discord")
             self.assertEqual(response.status_code, 200)
@@ -86,6 +88,7 @@ class RankingApiTests(IntegrationTestCase):
             manager.valkey.delete("discord:online_users")
 
     def test_online_users_rejects_unknown_platform(self):
+        harness.login(self.client, "76561198012345678")
         response = self.client.get("/api/user/online?platform=icq")
         self.assertEqual(response.status_code, 400)
 
