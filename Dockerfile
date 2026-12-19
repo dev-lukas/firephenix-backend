@@ -26,4 +26,5 @@ USER appuser
 
 EXPOSE 5000
 
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--timeout", "120", "run:app"]
+# The root filesystem is read-only in production and gunicornc is unused, so skip the control socket.
+CMD ["gunicorn", "--no-control-socket", "--bind", "0.0.0.0:5000", "--workers", "2", "--timeout", "120", "run:app"]
