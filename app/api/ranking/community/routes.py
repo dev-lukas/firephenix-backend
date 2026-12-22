@@ -11,15 +11,6 @@ TTT_FIELDS = (
     'innocent_wins', 'detective_wins', 'traitor_wins',
 )
 
-# usage_stats has one row per platform and full hour, so summing the user
-# counts gives the hours that players spent online.
-HOURLY_USERS = """
-    SELECT timestamp, SUM(user_count) AS users
-    FROM usage_stats
-    GROUP BY timestamp
-"""
-
-
 @ranking_community_bp.route('/api/ranking/community', methods=['GET'])
 @handle_errors
 @limiter.limit("60 per minute")
@@ -31,8 +22,7 @@ def get_community():
             'heatmap': _heatmap(db),
             'days': _days(db),
             'typical_day': _typical_day(db),
-            'peak': _peak(db),
-            'active': _active_players(db),
+            'season_players': _season_players(db),
             'new_players': _new_players(db),
             'ttt': _ttt(db),
         })
@@ -61,7 +51,11 @@ def _heatmap(db):
 
 
 def _days(db):
-    """Hours spent online on each day of the last year."""
+    """Hours spent online on each day of the last year.
+
+    usage_stats has one row per platform and full hour, so the sum of the user
+    counts is the number of hours.
+    """
     rows = db.execute_query("""
         SELECT DATE(timestamp) AS day, SUM(user_count)
         FROM usage_stats
@@ -74,41 +68,29 @@ def _days(db):
 
 def _typical_day(db):
     """Average number of users for each hour, over the last 90 days."""
-    rows = db.execute_query(f"""
+    rows = db.execute_query("""
         SELECT HOUR(timestamp) AS hour, AVG(users)
-        FROM ({HOURLY_USERS}) hourly
-        WHERE timestamp >= CURDATE() - INTERVAL 90 DAY
+        FROM (
+            SELECT timestamp, SUM(user_count) AS users
+            FROM usage_stats
+            WHERE timestamp >= CURDATE() - INTERVAL 90 DAY
+            GROUP BY timestamp
+        ) hourly
         GROUP BY hour
     """) or []
     return {hour: round(float(users), 1) for hour, users in rows}
 
 
-def _peak(db):
-    rows = db.execute_query(f"""
-        SELECT timestamp, users
-        FROM ({HOURLY_USERS}) hourly
-        ORDER BY users DESC, timestamp DESC
-        LIMIT 1
-    """)
-    if not rows or not rows[0][1]:
-        return None
-    return {'date': rows[0][0].date().isoformat(), 'users': int(rows[0][1])}
-
-
-def _active_players(db):
+def _season_players(db):
     rows = db.execute_query("""
-        SELECT
-            COUNT(DISTINCT CASE WHEN t.weekly_time > 0 THEN u.id END),
-            COUNT(DISTINCT CASE WHEN t.monthly_time > 0 THEN u.id END),
-            COUNT(DISTINCT CASE WHEN t.season_time > 0 THEN u.id END)
+        SELECT COUNT(DISTINCT u.id)
         FROM user u
         INNER JOIN time t ON
             (t.platform = 'discord' AND t.platform_uid = u.discord_id) OR
             (t.platform = 'teamspeak' AND t.platform_uid = u.teamspeak_id)
-        WHERE COALESCE(u.ranking_disabled, 0) = 0
+        WHERE COALESCE(u.ranking_disabled, 0) = 0 AND t.season_time > 0
     """)
-    week, month, season = rows[0] if rows else (0, 0, 0)
-    return {'week': week, 'month': month, 'season': season}
+    return rows[0][0] if rows else 0
 
 
 def _new_players(db):

@@ -10,7 +10,7 @@ from app.utils.security import limiter, handle_errors
 ranking_top_bp = Blueprint('ranking_top', __name__)
 
 TOP_DIVISION = 6
-TTT_KD_MIN_ROUNDS = 100
+TTT_RECORD_MIN_ROUNDS = 10
 
 @ranking_top_bp.route('/api/ranking/top', methods=['GET'])
 @handle_errors
@@ -258,13 +258,14 @@ def get_hall_of_fame():
             ORDER BY val DESC LIMIT 3
         """)
 
-    def query_ttt(expression, min_rounds=1):
+    def query_ttt(expression):
+        # One lucky round must not beat the regulars
         return query_top3(f"""
             SELECT u.id, COALESCE(u.name,'Unknown'), u.level, {expression} as val
             FROM user u
             INNER JOIN ttt_player_stats ttt ON ttt.steam_id = u.steam_id
             WHERE COALESCE(u.ranking_disabled, 0) = 0
-                AND ttt.rounds_played >= {min_rounds}
+                AND ttt.rounds_played >= {TTT_RECORD_MIN_ROUNDS}
             HAVING val > 0
             ORDER BY val DESC LIMIT 3
         """)
@@ -274,10 +275,8 @@ def get_hall_of_fame():
     ttt_kills = query_ttt('ttt.kills')
     ttt_wins = query_ttt('ttt.rounds_won')
     ttt_traitor_wins = query_ttt('ttt.traitor_wins')
-    # One lucky round must not beat the regulars
     ttt_kd = query_ttt(
-        'CAST(ROUND(ttt.kills / GREATEST(ttt.deaths, 1), 2) AS DOUBLE)',
-        min_rounds=TTT_KD_MIN_ROUNDS,
+        'CAST(ROUND(ttt.kills / GREATEST(ttt.deaths, 1), 2) AS DOUBLE)'
     )
 
     season_champions = _get_season_champions(db)

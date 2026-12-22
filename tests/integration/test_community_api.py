@@ -45,8 +45,7 @@ class CommunityApiTests(IntegrationTestCase):
         self.assertEqual(response.status_code, 200)
         body = response.get_json()
         self.assertEqual(body["days"], [])
-        self.assertIsNone(body["peak"])
-        self.assertEqual(body["active"], {"week": 0, "month": 0, "season": 0})
+        self.assertEqual(body["season_players"], 0)
         self.assertEqual(body["ttt"]["rounds_played"], 0)
         self.assertEqual(body["heatmap"]["0"]["night"], 0)
 
@@ -62,14 +61,13 @@ class CommunityApiTests(IntegrationTestCase):
         body = self.client.get("/api/ranking/community").get_json()
         self.assertEqual(body["days"], [{"date": evening.date().isoformat(), "hours": 9}])
         self.assertEqual(body["typical_day"], {"20": 7.0, "21": 2.0})
-        self.assertEqual(body["peak"]["users"], 50)
 
     def test_heatmap_and_active_players_hide_disabled(self):
         seed_user(self.db, discord_id="1", teamspeak_id="t1", name="Alpha")
         seed_user(self.db, discord_id="2", name="Ghost", ranking_disabled=1)
-        seed_time(self.db, platform="discord", platform_uid="1", weekly_time=5, monthly_time=5)
-        seed_time(self.db, platform="teamspeak", platform_uid="t1", weekly_time=5, monthly_time=5)
-        seed_time(self.db, platform="discord", platform_uid="2", weekly_time=5)
+        seed_time(self.db, platform="discord", platform_uid="1", season_time=5, monthly_time=5)
+        seed_time(self.db, platform="teamspeak", platform_uid="t1", season_time=5, monthly_time=5)
+        seed_time(self.db, platform="discord", platform_uid="2", season_time=5)
         self.seed_heatmap([
             ("1", "discord", 6, "night", 30),
             ("t1", "teamspeak", 6, "night", 12),
@@ -77,7 +75,7 @@ class CommunityApiTests(IntegrationTestCase):
         ])
         body = self.client.get("/api/ranking/community").get_json()
         self.assertEqual(body["heatmap"]["6"]["night"], 42)
-        self.assertEqual(body["active"], {"week": 1, "month": 1, "season": 0})
+        self.assertEqual(body["season_players"], 1)
         self.assertEqual(sum(row["count"] for row in body["new_players"]), 1)
 
         hall = self.client.get("/api/ranking/hall-of-fame").get_json()
@@ -91,7 +89,7 @@ class CommunityApiTests(IntegrationTestCase):
         self.seed_ttt([(11, 200, 90, 30, 300, 200), (12, 1, 1, 0, 5, 0), (99, 10, 1, 1, 1, 1)])
 
         hall = self.client.get("/api/ranking/hall-of-fame").get_json()
-        self.assertEqual([p["name"] for p in hall["ttt_kills"]], ["Regular", "Lucky"])
+        self.assertEqual([p["name"] for p in hall["ttt_kills"]], ["Regular"])
         self.assertEqual([(p["name"], p["value"]) for p in hall["ttt_kd"]], [("Regular", 1.5)])
         self.assertEqual([p["name"] for p in hall["ttt_traitor_wins"]], ["Regular"])
 
