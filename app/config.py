@@ -79,6 +79,24 @@ class Config:
     TTT_STATUS_HOST = os.getenv("TTT_STATUS_HOST", "firephenix.de")
     TTT_STATUS_PORT = int(os.getenv("TTT_STATUS_PORT", "27015"))
     TTT_STATUS_TIMEOUT_SECONDS = float(os.getenv("TTT_STATUS_TIMEOUT_SECONDS", "2"))
+    # Community game server. Its VM asks us for work (it cannot be reached from
+    # here), so without this token the sync endpoint stays closed.
+    GAMESERVER_AGENT_TOKEN = os.getenv("GAMESERVER_AGENT_TOKEN") or None
+    COMMUNITY_SERVER_HOST = os.getenv("COMMUNITY_SERVER_HOST", "play.firephenix.de")
+    GAMESERVER_OFFLINE_AFTER_SECONDS = 120
+    # A Minecraft name is on the whitelist this long before it must be confirmed.
+    MINECRAFT_CONFIRM_DAYS = 7
+    # A vote starts when the game was not played for a while or enough people ask.
+    GAME_VOTE_QUIET_DAYS = 14
+    GAME_VOTE_REQUESTS_NEEDED = 4
+    GAME_VOTE_REQUEST_VALID_DAYS = 30
+    GAME_VOTE_PAUSE_DAYS = 7
+    GAME_VOTE_HOURS = 72
+    GAME_VARIANT_VOTE_HOURS = 24
+    # Playing is open to every linked account, deciding is for regulars.
+    GAME_VOTE_MIN_LEVEL = 6
+    # With fewer voters the current game stays.
+    GAME_VOTE_MIN_VOTERS = 3
     TTT_SEASON_REWARD_ITEM_UUIDS = {
         1: {
             2: "66C32AD2-0232-4AF0-9F5E-B90D06DD61BA",

@@ -1,0 +1,482 @@
+"""Community game server: sync with the VM, votes, whitelist and admin controls."""
+
+import threading
+import unittest
+from datetime import timedelta
+from unittest.mock import patch
+
+from . import harness
+from .harness import IntegrationTestCase, seed_user, skip_unless_integration
+
+TOKEN = "agent-token"
+CATALOG = {
+    "groups": {"minecraft": {"display_name": "Minecraft", "description": "Bauen"}},
+    "games": [
+        {"id": "mc-cobblemon", "display_name": "Cobblemon", "group": "minecraft", "players": 20, "access": "whitelist"},
+        {"id": "mc-vanilla", "display_name": "Vanilla", "group": "minecraft", "players": 20, "access": "whitelist"},
+        {"id": "terraria", "display_name": "Terraria", "players": 16, "access": "password", "cover": None},
+    ],
+}
+URL = "/api/gameservers/community"
+MINECRAFT = "/api/user/profile/minecraft"
+UUIDS = {name: f"00000000-0000-4000-8000-00000000000{i}" for i, name in enumerate(("Anna", "Bert", "Cleo"))}
+
+
+def fake_account(name):
+    return {"uuid": UUIDS[name], "name": name} if name in UUIDS else None
+
+
+class CommunityServerCase(IntegrationTestCase):
+    def setUp(self):
+        super().setUp()
+        from app.config import Config
+        from app.utils import community_server
+
+        self.server = community_server
+        self.now = community_server.utc_now()
+        for patcher in (
+            patch.object(Config, "GAMESERVER_AGENT_TOKEN", TOKEN),
+            patch("app.utils.community_server.utc_now", side_effect=lambda: self.now),
+            patch("app.api.user.profile.minecraft.routes.find_account", side_effect=fake_account),
+            patch("app.api.user.profile.minecraft.routes.fetch_skin", return_value="data:image/png;base64,AA"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def pass_time(self, **kwargs):
+        self.now += timedelta(**kwargs)
+
+    def sync(self, active="mc-vanilla", players=0, running=True, token=TOKEN, **extra):
+        return self.client.post(
+            "/api/gameservers/agent/sync",
+            json={"catalog": CATALOG, "active": active, "players": players, "running": running, **extra},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    def member(self, number, linked=True, level=6):
+        steam_id = str(76561198100000000 + number)
+        seed_user(self.db, steam_id=steam_id, discord_id=f"d{number}" if linked else None, name=f"User {number}",
+                  level=level)
+        client = self.app.test_client()
+        return client, harness.login(client, steam_id)
+
+    def status(self, client=None):
+        response = (client or self.client).get(URL)
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()
+
+    def vote(self, who, *options, vote_id=None):
+        client, headers = who
+        vote_id = vote_id or self.status()["vote"]["id"]
+        return client.put(f"{URL}/vote", json={"vote_id": vote_id, "options": list(options)}, headers=headers)
+
+    def ask(self, who, method="put"):
+        client, headers = who
+        return getattr(client, method)(f"{URL}/request", headers=headers)
+
+    def start_vote(self, count=4):
+        members = [self.member(number) for number in range(count)]
+        for who in members:
+            self.assertEqual(self.ask(who).status_code, 200)
+        self.assertIsNotNone(self.status()["vote"])
+        return members
+
+
+@skip_unless_integration
+class SyncTests(CommunityServerCase):
+    def test_nothing_reported_yet(self):
+        body = self.status()
+        self.assertEqual(body["server"]["status"], "offline")
+        self.assertIsNone(body["server"]["game"])
+        self.assertEqual(body["options"], [])
+        self.assertIsNone(body["vote"])
+
+    def test_token_is_required(self):
+        from app.config import Config
+        self.assertEqual(self.sync(token="wrong").status_code, 401)
+        self.assertEqual(self.sync(token="").status_code, 401)
+        self.assertEqual(self.sync(token="ü").status_code, 401)
+        with patch.object(Config, "GAMESERVER_AGENT_TOKEN", None):
+            self.assertEqual(self.sync(token="None").status_code, 503)
+            self.assertEqual(self.sync(token="").status_code, 503)
+
+    def test_broken_reports_are_refused(self):
+        for catalog in (None, [], {}, {"games": []}, {"games": [{"id": "x"}]}, {"games": ["x"]}):
+            with self.subTest(catalog=catalog):
+                self.assertEqual(self.sync(catalog=catalog).status_code, 400)
+        self.assertEqual(self.status()["options"], [])
+
+    def test_report_is_shown_and_running_game_is_kept(self):
+        self.assertEqual(self.sync(players=3).get_json(), {"game": "mc-vanilla", "whitelist": [], "codes": []})
+        body = self.status()
+        self.assertEqual(body["server"]["status"], "online")
+        self.assertEqual(body["server"]["game"]["display_name"], "Vanilla")
+        self.assertEqual(body["server"]["players"], 3)
+        self.assertEqual([option["id"] for option in body["options"]], ["minecraft", "terraria"])
+
+    def test_game_stopped_on_the_vm_is_offline(self):
+        self.sync()
+        self.sync(active=None, running=False)
+        self.assertEqual(self.status()["server"]["status"], "offline")
+
+    def test_silent_vm_counts_as_offline(self):
+        self.sync(players=3)
+        self.pass_time(minutes=3)
+        server = self.status()["server"]
+        self.assertEqual((server["status"], server["players"]), ("offline", 0))
+
+    def test_password_only_for_members(self):
+        self.sync(active="terraria", password="geheim")
+        self.assertNotIn("geheim", self.client.get(URL).get_data(as_text=True))
+        self.assertNotIn("geheim", self.member(1, linked=False)[0].get(URL).get_data(as_text=True))
+        self.assertEqual(self.status(self.member(2)[0])["me"]["join_password"], "geheim")
+
+
+@skip_unless_integration
+class VoteTests(CommunityServerCase):
+    def setUp(self):
+        super().setUp()
+        self.sync()
+
+    def test_enough_requests_start_a_vote(self):
+        members = [self.member(number) for number in range(4)]
+        for who in members[:3]:
+            self.assertIsNone(self.ask(who).get_json()["vote"])
+        self.assertEqual(self.ask(members[0]).get_json()["requests"]["count"], 3)
+        self.assertEqual(self.ask(members[0], "delete").get_json()["requests"]["count"], 2)
+        self.ask(members[0])
+        self.assertIsNotNone(self.ask(members[3]).get_json()["vote"])
+        self.assertEqual(self.ask(members[0]).status_code, 409)
+        self.assertEqual(self.status()["requests"]["count"], 0)
+
+    def test_old_requests_expire(self):
+        members = [self.member(number) for number in range(4)]
+        for who in members[:3]:
+            self.ask(who)
+        self.pass_time(days=31)
+        self.assertEqual(self.ask(members[3]).get_json()["requests"]["count"], 1)
+
+    def test_quiet_server_starts_a_vote_but_played_one_does_not(self):
+        for _ in range(20):
+            self.pass_time(days=1)
+            self.sync(players=1)
+        self.assertIsNone(self.status()["vote"])
+        self.pass_time(days=13)
+        self.sync()
+        self.assertIsNone(self.status()["vote"])
+        self.pass_time(days=1)
+        self.sync()
+        self.assertIsNotNone(self.status()["vote"])
+
+    def test_unreachable_server_starts_no_vote(self):
+        self.pass_time(days=30)
+        self.assertIsNone(self.status()["vote"])
+
+    def test_who_may_vote(self):
+        self.start_vote()
+        vote_id = self.status()["vote"]["id"]
+        self.assertEqual(self.vote(self.member(10, linked=False), "terraria").status_code, 403)
+        self.assertEqual(self.vote((self.client, {}), "terraria").status_code, 401)
+        client, _ = self.member(11)
+        self.assertEqual(self.vote((client, {}), "terraria").status_code, 403)
+        self.assertEqual(self.vote(self.member(12), "mc-vanilla").status_code, 400)
+        self.assertEqual(self.vote(self.member(13), "terraria", vote_id=vote_id + 1).status_code, 409)
+
+    def test_level_is_needed_for_deciding_but_not_for_playing(self):
+        newcomer = self.member(20, level=5)
+        self.assertEqual(self.ask(newcomer).status_code, 403)
+        self.start_vote()
+        response = self.vote(newcomer, "terraria")
+        self.assertEqual((response.status_code, response.get_json()["error"]), (403, "Abstimmen kannst du ab Level 6."))
+        body = self.status(newcomer[0])
+        self.assertEqual((body["me"]["member"], body["me"]["can_vote"], body["vote_level"]), (True, False, 6))
+        self.assertEqual(body["vote"]["voters"], 0)
+        linked = newcomer[0].put(MINECRAFT, json={"name": "Anna"}, headers=newcomer[1])
+        self.assertEqual(linked.status_code, 200)
+        self.assertTrue(self.status(self.member(21)[0])["me"]["can_vote"])
+
+    def test_ballot_can_be_changed_and_counts_once(self):
+        members = self.start_vote()
+        self.vote(members[0], "terraria", "minecraft", "terraria")
+        body = self.vote(members[0], "terraria").get_json()
+        self.assertEqual({o["id"]: o["votes"] for o in body["vote"]["options"]}, {"minecraft": 0, "terraria": 1})
+        self.assertEqual((body["vote"]["voters"], body["me"]["ballot"]), (1, ["terraria"]))
+        self.assertEqual(self.vote(members[0]).get_json()["vote"]["voters"], 0)
+
+    def test_single_game_wins_and_is_switched_to(self):
+        members = self.start_vote()
+        for who in members[:3]:
+            self.vote(who, "terraria")
+        self.vote(members[3], "minecraft", "terraria")
+        self.pass_time(hours=73)
+        self.assertEqual(self.sync().get_json()["game"], "terraria")
+        server = self.status()["server"]
+        self.assertEqual((server["status"], server["next_game"]), ("starting", "Terraria"))
+        self.assertIsNone(self.status()["vote"])
+        self.sync(active="terraria")
+        self.assertEqual(self.status()["server"]["status"], "online")
+
+    def test_group_leads_to_a_second_vote(self):
+        self.sync(active="terraria")
+        self.db.cursor.execute("UPDATE gameserver_state SET desired_game = 'terraria'")
+        self.db.conn.commit()
+        members = self.start_vote()
+        for who in members[:3]:
+            self.vote(who, "minecraft")
+        self.pass_time(hours=73)
+        body = self.status()
+        self.assertEqual(body["vote"]["group"]["name"], "Minecraft")
+        self.assertEqual([o["id"] for o in body["vote"]["options"]], ["mc-cobblemon", "mc-vanilla"])
+        self.assertEqual(self.sync(active="terraria").get_json()["game"], "terraria")
+        self.vote(members[0], "mc-vanilla")
+        self.pass_time(hours=25)
+        self.assertEqual(self.sync(active="terraria").get_json()["game"], "mc-vanilla")
+
+    def test_too_few_voters_change_nothing(self):
+        members = self.start_vote()
+        self.vote(members[0], "terraria")
+        self.vote(members[1], "terraria")
+        self.pass_time(hours=73)
+        self.assertEqual(self.sync().get_json()["game"], "mc-vanilla")
+        self.assertIsNone(self.status()["vote"])
+
+    def test_tie_keeps_the_current_game(self):
+        members = self.start_vote()
+        for who, choice in zip(members, ("terraria", "terraria", "minecraft", "minecraft")):
+            self.vote(who, choice)
+        self.pass_time(hours=73)
+        self.assertEqual(self.status()["vote"]["group"]["id"], "minecraft")
+        self.pass_time(hours=25)
+        self.assertEqual(self.sync().get_json()["game"], "mc-vanilla")
+
+    def test_pause_after_a_vote(self):
+        members = self.start_vote()
+        for who in members:
+            self.vote(who, "terraria")
+        self.pass_time(hours=73)
+        for who in members:
+            self.assertIsNone(self.ask(who).get_json()["vote"])
+        self.assertIsNotNone(self.status()["requests"]["possible_from"])
+        self.pass_time(days=7)
+        self.assertIsNotNone(self.status()["vote"])
+
+    def test_vote_is_closed_only_once_with_many_requests(self):
+        members = self.start_vote()
+        for who in members:
+            self.vote(who, "minecraft")
+        self.pass_time(hours=73)
+        results = []
+        threads = [
+            threading.Thread(target=lambda: results.append(self.app.test_client().get(URL).status_code))
+            for _ in range(8)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(results, [200] * 8)
+        self.assertEqual(self.fetch_all("SELECT status, COUNT(*) FROM game_round GROUP BY status ORDER BY status"),
+                         [("open", 1), ("closed", 1)])
+
+
+@skip_unless_integration
+class MinecraftTests(CommunityServerCase):
+    def enter(self, who, name):
+        return who[0].put(MINECRAFT, json={"name": name}, headers=who[1])
+
+    def confirm(self, who, code):
+        return who[0].post(f"{MINECRAFT}/confirm", json={"code": code}, headers=who[1])
+
+    def account(self, who):
+        return who[0].get(MINECRAFT).get_json()["account"]
+
+    def codes(self, *names):
+        """What the VM is told to send while these players are online."""
+        codes = self.sync(online=[UUIDS[name] for name in names]).get_json()["codes"]
+        return {entry["profile"]: entry["code"] for entry in codes}
+
+    def names(self):
+        return [entry["name"] for entry in self.sync().get_json()["whitelist"]]
+
+    def test_name_is_whitelisted_and_linked_only_with_the_code(self):
+        who = self.member(1)
+        preview = who[0].get(f"{MINECRAFT}/lookup?name=Anna").get_json()["account"]
+        self.assertEqual((preview["name"], preview["uuid"]), ("Anna", UUIDS["Anna"]))
+        self.assertEqual(self.names(), [])
+        response = self.enter(who, " Anna ")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.sync().get_json()["whitelist"], [{"uuid": UUIDS["Anna"], "name": "Anna"}])
+        self.assertEqual((self.account(who)["confirmed"], self.account(who)["code_sent"]), (False, False))
+        self.assertEqual(self.confirm(who, "").status_code, 400)
+
+        code = self.codes("Anna")["User 1"]
+        self.assertRegex(code, r"^\d{6}$")
+        self.assertTrue(self.account(who)["code_sent"])
+        wrong = "000000" if code != "000000" else "000001"
+        self.assertEqual(self.confirm(who, wrong).status_code, 400)
+        self.assertTrue(self.confirm(who, f" {code} ").get_json()["account"]["confirmed"])
+        self.assertEqual(self.names(), ["Anna"])
+        self.assertEqual(self.confirm(who, code).status_code, 400)
+
+    def test_code_never_reaches_the_website(self):
+        who = self.member(1)
+        entered = self.enter(who, "Anna").get_data(as_text=True)
+        code = self.codes("Anna")["User 1"]
+        harness.admin_session(self.client)
+        for text in (
+            entered, who[0].get(MINECRAFT).get_data(as_text=True), who[0].get(URL).get_data(as_text=True),
+            self.client.get("/api/admin/community-server").get_data(as_text=True),
+        ):
+            self.assertNotIn(code, text)
+
+    def test_code_is_sent_on_every_join_but_not_all_the_time(self):
+        who = self.member(1)
+        self.assertEqual(self.codes("Anna"), {})
+        self.enter(who, "Anna")
+        code = self.codes("Anna", "Bert")
+        self.assertEqual(list(code), ["User 1"])
+        self.assertEqual(self.codes("Anna"), {})
+        self.assertEqual(self.codes(), {})
+        self.assertEqual(self.codes("Anna"), code)
+        self.confirm(who, code["User 1"])
+        self.codes()
+        self.assertEqual(self.codes("Anna"), {})
+
+    def test_same_name_in_two_profiles_goes_to_whoever_has_the_code(self):
+        faker, owner = self.member(1), self.member(2)
+        self.assertEqual(self.enter(faker, "Anna").status_code, 200)
+        self.assertEqual(self.enter(owner, "Anna").status_code, 200)
+        self.assertEqual(self.names(), ["Anna"])
+        codes = self.codes("Anna")
+        self.assertEqual(set(codes), {"User 1", "User 2"})
+        if codes["User 1"] != codes["User 2"]:
+            self.assertEqual(self.confirm(faker, codes["User 2"]).status_code, 400)
+        self.assertEqual(self.confirm(owner, codes["User 2"]).status_code, 200)
+        self.assertIsNone(self.account(faker))
+        self.assertEqual(self.confirm(faker, codes["User 1"]).status_code, 400)
+        self.assertEqual(self.enter(faker, "Anna").status_code, 409)
+
+    def test_unconfirmed_names_expire(self):
+        who, other = self.member(1), self.member(2)
+        self.enter(who, "Anna")
+        self.enter(other, "Bert")
+        self.confirm(other, self.codes("Bert")["User 2"])
+        self.pass_time(days=6)
+        self.assertEqual(self.names(), ["Anna", "Bert"])
+        self.pass_time(days=1)
+        self.assertEqual(self.names(), ["Bert"])
+        self.assertIsNone(self.account(who))
+        self.assertEqual(self.enter(who, "Anna").status_code, 200)
+
+    def test_one_name_per_profile_and_change(self):
+        who = self.member(1)
+        self.enter(who, "Anna")
+        self.assertEqual(self.enter(who, "Bert").status_code, 409)
+        self.assertIsNone(who[0].delete(MINECRAFT, headers=who[1]).get_json()["account"])
+        self.assertEqual(self.names(), [])
+        self.assertEqual(self.enter(who, "Bert").status_code, 200)
+
+    def test_bad_names(self):
+        who = self.member(1)
+        for name, status in (("ab", 400), ("a b c", 400), ("x" * 17, 400), ("../x", 400), (None, 400), ("Nobody", 404)):
+            with self.subTest(name=name):
+                self.assertEqual(self.enter(who, name).status_code, status)
+
+    def test_login_and_linked_platform_are_required(self):
+        self.assertEqual(self.client.get(f"{MINECRAFT}/lookup?name=Anna").status_code, 401)
+        self.assertEqual(self.enter((self.client, {}), "Anna").status_code, 401)
+        self.assertEqual(self.confirm((self.client, {}), "123456").status_code, 401)
+        client = self.member(1)[0]
+        self.assertEqual(self.enter((client, {}), "Anna").status_code, 403)
+        self.assertEqual(self.confirm((client, {}), "123456").status_code, 403)
+        self.assertEqual(self.enter(self.member(2, linked=False), "Anna").status_code, 403)
+
+    def test_tells_whether_a_code_can_arrive(self):
+        who = self.member(1)
+        ready = lambda: who[0].get(MINECRAFT).get_json()["server"]["ready"]
+        self.assertFalse(ready())
+        self.sync()
+        self.assertTrue(ready())
+        self.db.cursor.execute("UPDATE gameserver_state SET desired_game = 'terraria'")
+        self.db.conn.commit()
+        self.sync(active="terraria")
+        self.assertFalse(ready())
+
+    def test_broken_player_ids_are_refused(self):
+        self.assertEqual(self.sync(online=["x"]).status_code, 400)
+        self.assertEqual(self.sync(online=5).status_code, 400)
+
+    def test_whitelist_ends_with_the_linked_platform(self):
+        self.enter(self.member(1), "Anna")
+        self.db.cursor.execute("UPDATE user SET discord_id = NULL")
+        self.db.conn.commit()
+        self.assertEqual(self.names(), [])
+
+
+@skip_unless_integration
+class AdminTests(CommunityServerCase):
+    BASE = "/api/admin/community-server"
+
+    def setUp(self):
+        super().setUp()
+        self.sync()
+
+    def admin(self, path, body):
+        return self.client.post(f"{self.BASE}/{path}", json=body, headers=harness.admin_session(self.client))
+
+    def test_only_admins(self):
+        client, headers = self.member(1)
+        self.assertEqual(client.get(self.BASE).status_code, 403)
+        for path in ("game", "vote", "minecraft"):
+            self.assertEqual(client.post(f"{self.BASE}/{path}", json={}, headers=headers).status_code, 403)
+            harness.admin_session(self.client)
+            self.assertEqual(self.client.post(f"{self.BASE}/{path}", json={}).status_code, 403)
+
+    def test_choose_game(self):
+        self.assertEqual(self.admin("game", {"game": "nope"}).status_code, 400)
+        self.assertEqual(self.admin("game", {"game": "terraria"}).get_json()["desired_game"], "terraria")
+        self.assertEqual(self.sync().get_json()["game"], "terraria")
+
+    def test_vote_controls(self):
+        self.assertEqual(self.admin("vote", {"action": "finish"}).status_code, 409)
+        self.assertEqual(self.admin("vote", {"action": "bogus"}).status_code, 400)
+        self.assertIsNotNone(self.admin("vote", {"action": "start"}).get_json()["vote"])
+        self.assertEqual(self.admin("vote", {"action": "start"}).status_code, 409)
+        self.assertIsNone(self.admin("vote", {"action": "cancel"}).get_json()["vote"])
+        self.assertIsNone(self.status()["requests"]["possible_from"])
+        self.admin("vote", {"action": "start"})
+        for number in range(3):
+            self.vote(self.member(number), "terraria")
+        self.assertEqual(self.admin("vote", {"action": "finish"}).get_json()["desired_game"], "terraria")
+
+    def test_block_and_remove(self):
+        client, headers = self.member(1)
+        client.put(MINECRAFT, json={"name": "Anna"}, headers=headers)
+        account = self.client_overview()["minecraft_accounts"][0]
+        self.assertEqual((account["name"], account["user_name"]), ("Anna", "User 1"))
+        target = {"steam_id": account["steam_id"]}
+        self.admin("minecraft", {**target, "action": "block"})
+        self.assertEqual(self.sync().get_json()["whitelist"], [])
+        self.assertEqual(client.delete(MINECRAFT, headers=headers).status_code, 409)
+        self.assertEqual(client.put(MINECRAFT, json={"name": "Bert"}, headers=headers).status_code, 409)
+        other, other_headers = self.member(2)
+        self.assertEqual(other.put(MINECRAFT, json={"name": "Anna"}, headers=other_headers).status_code, 409)
+        self.pass_time(days=8)
+        self.assertEqual(len(self.client_overview()["minecraft_accounts"]), 1)
+        self.pass_time(days=-8)
+        self.admin("minecraft", {**target, "action": "unblock"})
+        self.assertEqual(len(self.sync().get_json()["whitelist"]), 1)
+        self.admin("minecraft", {**target, "action": "remove"})
+        self.assertEqual(self.client_overview()["minecraft_accounts"], [])
+        self.assertEqual(self.admin("minecraft", {**target, "action": "remove"}).status_code, 404)
+        entries = self.client.get("/api/admin/audit-log").get_json()["entries"]
+        self.assertEqual(entries[1]["action"], "minecraft_remove")
+        self.assertEqual(entries[1]["player_name"], "User 1")
+
+    def client_overview(self):
+        harness.admin_session(self.client)
+        return self.client.get(self.BASE).get_json()
+
+
+if __name__ == "__main__":
+    unittest.main()

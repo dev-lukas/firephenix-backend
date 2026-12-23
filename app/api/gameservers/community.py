@@ -1,0 +1,164 @@
+"""Community game server: status and votes for the website, sync for the VM."""
+
+import json
+import secrets
+import uuid
+
+from flask import Blueprint, jsonify, request, session
+
+from app.config import Config
+from app.utils import community_server as server
+from app.utils.database import DatabaseManager
+from app.utils.security import csrf_required, handle_errors, limiter, login_required, user_limit
+
+community_server_bp = Blueprint("community_server", __name__)
+
+NOT_A_MEMBER = "Verbinde zuerst Discord oder TeamSpeak mit deinem Profil."
+
+
+def _vote_blocker(db, steam_id):
+    """Why this account may not vote, or None."""
+    level = server.member_level(db, steam_id)
+    if level is None:
+        return NOT_A_MEMBER
+    if level < Config.GAME_VOTE_MIN_LEVEL:
+        return f"Abstimmen kannst du ab Level {Config.GAME_VOTE_MIN_LEVEL}."
+    return None
+
+
+def _describe(db, state):
+    body = server.describe(db, state, session.get("steam_id"))
+    db.conn.commit()
+    return jsonify(body)
+
+
+@community_server_bp.route("/api/gameservers/community")
+@handle_errors
+def community_status():
+    db = DatabaseManager()
+    try:
+        return _describe(db, server.advance(db))
+    finally:
+        db.close()
+
+
+@community_server_bp.route("/api/gameservers/community/vote", methods=["PUT"])
+@login_required
+@csrf_required
+@handle_errors
+@limiter.limit("30 per minute")
+@user_limit("30 per minute")
+def cast_vote():
+    """Replace the own ballot. An empty list takes the vote back."""
+    payload = request.get_json(silent=True) or {}
+    options = payload.get("options")
+    if not isinstance(options, list) or not all(isinstance(option, str) for option in options):
+        return jsonify({"error": "Ungültige Auswahl."}), 400
+    steam_id = session["steam_id"]
+
+    db = DatabaseManager()
+    try:
+        state = server.advance(db)
+        vote = server.open_round(db)
+        blocker = _vote_blocker(db, steam_id)
+        if blocker:
+            db.conn.commit()
+            return jsonify({"error": blocker}), 403
+        if not vote or vote["id"] != payload.get("vote_id"):
+            db.conn.commit()
+            return jsonify({"error": "Diese Abstimmung ist schon vorbei."}), 409
+        if not set(options) <= set(vote["options"]):
+            db.conn.commit()
+            return jsonify({"error": "Ungültige Auswahl."}), 400
+        db.cursor.execute(
+            "DELETE FROM game_ballot WHERE round_id = %s AND steam_id = %s", (vote["id"], steam_id)
+        )
+        for option in set(options):
+            db.cursor.execute(
+                "INSERT INTO game_ballot (round_id, steam_id, option_id) VALUES (%s, %s, %s)",
+                (vote["id"], steam_id, option),
+            )
+        return _describe(db, state)
+    finally:
+        db.close()
+
+
+@community_server_bp.route("/api/gameservers/community/request", methods=["PUT", "DELETE"])
+@login_required
+@csrf_required
+@handle_errors
+@limiter.limit("10 per minute")
+@user_limit("10 per minute")
+def request_vote():
+    """Ask for a new vote, or take that back."""
+    steam_id = session["steam_id"]
+    db = DatabaseManager()
+    try:
+        server.advance(db)
+        blocker = _vote_blocker(db, steam_id)
+        if blocker:
+            db.conn.commit()
+            return jsonify({"error": blocker}), 403
+        if server.open_round(db):
+            db.conn.commit()
+            return jsonify({"error": "Es läuft schon eine Abstimmung."}), 409
+        if request.method == "DELETE":
+            db.cursor.execute("DELETE FROM game_vote_request WHERE steam_id = %s", (steam_id,))
+        else:
+            db.cursor.execute(
+                "REPLACE INTO game_vote_request (steam_id, created_at) VALUES (%s, %s)",
+                (steam_id, server.utc_now()),
+            )
+        # This request may be the one that starts the vote.
+        return _describe(db, server.advance(db))
+    finally:
+        db.close()
+
+
+@community_server_bp.route("/api/gameservers/agent/sync", methods=["POST"])
+@handle_errors
+def agent_sync():
+    """The VM reports what it runs and gets back what it should run."""
+    if not Config.GAMESERVER_AGENT_TOKEN:
+        return jsonify({"error": "Not configured"}), 503
+    provided = request.headers.get("Authorization", "").removeprefix("Bearer ")
+    if not secrets.compare_digest(provided.encode(), Config.GAMESERVER_AGENT_TOKEN.encode()):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    payload = request.get_json(silent=True) or {}
+    try:
+        catalog = server.clean_catalog(payload["catalog"])
+        players = max(0, int(payload.get("players") or 0))
+        online = sorted({str(uuid.UUID(player)) for player in payload.get("online") or []})[:200]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return jsonify({"error": "Invalid report"}), 400
+    active = payload.get("active")
+    active = active if server.find_game(catalog, active) else None
+    password = payload.get("password")
+
+    now = server.utc_now()
+    db = DatabaseManager()
+    try:
+        before = server.lock_state(db)
+        db.cursor.execute(
+            """UPDATE gameserver_state
+            SET catalog = %s, active_game = %s, desired_game = COALESCE(desired_game, %s),
+                running = %s, players = %s, online = %s, join_password = %s, reported_at = %s,
+                quiet_since = %s
+            WHERE id = 1""",
+            (
+                json.dumps(catalog), active, active, bool(payload.get("running")), players, json.dumps(online),
+                str(password)[:64] if password else None, now,
+                now if players or not before["quiet_since"] else before["quiet_since"],
+            ),
+        )
+        state = server.advance(db, now)
+        body = {
+            "game": state["desired_game"] if server.find_game(catalog, state["desired_game"]) else None,
+            "whitelist": server.whitelist(db),
+            "codes": server.codes_to_send(db, online, set(online) - set(before["online"]), now),
+        }
+        db.conn.commit()
+        return jsonify(body)
+    finally:
+        db.close()

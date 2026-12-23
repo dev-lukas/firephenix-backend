@@ -531,6 +531,64 @@ class DatabaseManager:
                     INDEX idx_admin_audit_admin (admin_steam_id)
                 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
             """)
+            # Community game server. All DATETIME values here are UTC, written by the app.
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS gameserver_state (
+                    id INT PRIMARY KEY DEFAULT 1,
+                    catalog JSON NULL,
+                    active_game VARCHAR(64) NULL,
+                    desired_game VARCHAR(64) NULL,
+                    running BOOLEAN NOT NULL DEFAULT 0,
+                    players INT NOT NULL DEFAULT 0,
+                    online JSON NULL,
+                    join_password VARCHAR(64) NULL,
+                    reported_at DATETIME NULL,
+                    quiet_since DATETIME NULL
+                ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+            """)
+            self.cursor.execute("INSERT IGNORE INTO gameserver_state (id) VALUES (1)")
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS game_round (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    group_id VARCHAR(64) NULL,
+                    options JSON NOT NULL,
+                    status ENUM('open', 'closed', 'cancelled') NOT NULL DEFAULT 'open',
+                    winner VARCHAR(64) NULL,
+                    started_at DATETIME NOT NULL,
+                    ends_at DATETIME NOT NULL,
+                    INDEX idx_game_round_status (status)
+                ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+            """)
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS game_ballot (
+                    round_id INT NOT NULL,
+                    steam_id BIGINT NOT NULL,
+                    option_id VARCHAR(64) NOT NULL,
+                    PRIMARY KEY (round_id, steam_id, option_id)
+                ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+            """)
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS game_vote_request (
+                    steam_id BIGINT NOT NULL PRIMARY KEY,
+                    created_at DATETIME NOT NULL
+                ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+            """)
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS minecraft_account (
+                    steam_id BIGINT NOT NULL PRIMARY KEY,
+                    uuid VARCHAR(36) NOT NULL,
+                    name VARCHAR(16) NOT NULL,
+                    skin TEXT NULL,
+                    confirmed BOOLEAN NOT NULL DEFAULT 0,
+                    code CHAR(6) NULL,
+                    code_sent_at DATETIME NULL,
+                    blocked BOOLEAN NOT NULL DEFAULT 0,
+                    created_at DATETIME NOT NULL,
+                    -- Many may enter a name, only one profile can confirm it.
+                    confirmed_uuid VARCHAR(36) AS (IF(confirmed, uuid, NULL)) STORED UNIQUE,
+                    INDEX idx_minecraft_uuid (uuid)
+                ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+            """)
             self.cursor.execute("""
                 ALTER TABLE reset_log
                 ADD COLUMN IF NOT EXISTS last_season_reset DATETIME
