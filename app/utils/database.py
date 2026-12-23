@@ -552,7 +552,11 @@ class DatabaseManager:
                     new_world VARCHAR(32) NULL
                 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
             """)
-            self.cursor.execute("INSERT IGNORE INTO gameserver_state (id) VALUES (1)")
+            # This runs for every connection, and the insert would wait for whoever
+            # has the row locked, so only insert it when it is missing.
+            self.cursor.execute("SELECT 1 FROM gameserver_state WHERE id = 1")
+            if not self.cursor.fetchone():
+                self.cursor.execute("INSERT IGNORE INTO gameserver_state (id) VALUES (1)")
             self.cursor.execute("""
                 CREATE TABLE IF NOT EXISTS game_round (
                     id INT AUTO_INCREMENT PRIMARY KEY,

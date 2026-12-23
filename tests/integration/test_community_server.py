@@ -102,6 +102,26 @@ class CommunityServerCase(IntegrationTestCase):
 
 @skip_unless_integration
 class SyncTests(CommunityServerCase):
+    def test_locked_state_does_not_hold_up_other_connections(self):
+        from app.utils.database import DatabaseManager
+        holder = DatabaseManager()
+        self.addCleanup(holder.close)
+        self.server.lock_state(holder)
+        other = threading.Thread(target=lambda: DatabaseManager().close())
+        other.start()
+        other.join(timeout=5)
+        waited = other.is_alive()
+        holder.conn.rollback()
+        other.join()
+        self.assertFalse(waited)
+
+    def test_missing_state_is_created_again(self):
+        from app.utils.database import DatabaseManager
+        self.db.cursor.execute("DELETE FROM gameserver_state")
+        self.db.conn.commit()
+        DatabaseManager().close()
+        self.assertEqual(self.status()["server"]["status"], "sleeping")
+
     def test_nothing_reported_yet(self):
         body = self.status()
         self.assertEqual(body["server"]["status"], "sleeping")
