@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from unittest.mock import patch
 
 from . import harness
 from .harness import (
@@ -179,3 +180,142 @@ class AdminSpecialAchievementTests(IntegrationTestCase):
         self.assertIn("special_achievement_grant", actions)
         self.assertIn("special_achievement_revoke", actions)
 
+
+
+@skip_unless_integration
+class AdminPlayerSearchTests(IntegrationTestCase):
+    def search(self, query=""):
+        harness.admin_session(self.client)
+        response = self.client.get(f"/api/admin/players/search{query}")
+        self.assertEqual(response.status_code, 200, response.get_json())
+        return [player["name"] for player in response.get_json()["players"]]
+
+    def test_without_query_lists_last_active_players_first(self):
+        seed_user(self.db, discord_id="d-old", name="Old")
+        seed_user(self.db, teamspeak_id="t-new", name="New")
+        seed_user(self.db, discord_id="d-never", name="Never")
+        seed_time(self.db, platform="discord", platform_uid="d-old", total_time=5)
+        seed_time(self.db, platform="teamspeak", platform_uid="t-new", total_time=7)
+        self.db.cursor.execute(
+            "UPDATE time SET last_update = '2024-01-01' WHERE platform_uid = 'd-old'"
+        )
+        self.db.conn.commit()
+
+        self.assertEqual(self.search(), ["New", "Old", "Never"])
+
+    def test_exact_name_first_and_wildcards_are_literal(self):
+        seed_user(self.db, discord_id="1a", name="Max")
+        seed_user(self.db, discord_id="2a", name="Maximilian")
+        seed_user(self.db, discord_id="3a", name="100% Max")
+
+        self.assertEqual(self.search("?q=max"), ["Max", "Maximilian", "100% Max"])
+        self.assertEqual(self.search("?q=%25"), ["100% Max"])
+
+    def test_finds_by_user_id_and_filters_excluded(self):
+        user_id = seed_user(self.db, discord_id="x", name="Shown")
+        seed_user(self.db, discord_id="y", name="Hidden", ranking_disabled=1)
+
+        self.assertEqual(self.search(f"?q=%23{user_id}"), ["Shown"])
+        self.assertEqual(self.search("?filter=excluded"), ["Hidden"])
+
+
+@skip_unless_integration
+class AdminExclusionTests(IntegrationTestCase):
+    def post(self, user_id, body, role_result):
+        headers = harness.admin_session(self.client)
+        with patch(
+            "app.api.admin.routes.valkey_manager.set_ignore_role",
+            side_effect=lambda platform, *_, **__: {"ok": role_result[platform]},
+        ) as role:
+            response = self.client.post(
+                f"/api/admin/players/{user_id}/exclusion", json=body, headers=headers
+            )
+        return response, role
+
+    def test_exclude_and_include_again(self):
+        user_id = seed_user(
+            self.db, discord_id="d1", teamspeak_id="t1", name="Target"
+        )
+        seed_time(self.db, platform="discord", platform_uid="d1", total_time=60 * 60)
+
+        response, _ = self.post(
+            user_id,
+            {"excluded": True, "reason": "afk"},
+            {"discord": False, "teamspeak": True},
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["failed_platforms"], ["discord"])
+        query = """
+            SELECT ranking_disabled, ranking_disabled_at IS NULL, ranking_disabled_reason
+            FROM user
+        """
+        self.assertEqual(self.fetch_all(query), [(1, 0, "afk")])
+
+        response, role = self.post(
+            user_id,
+            {"excluded": False, "reason": "mistake"},
+            {"discord": True, "teamspeak": True},
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertFalse(role.call_args.kwargs["add"])
+        self.assertEqual(self.fetch_all(query), [(0, 1, None)])
+        self.assertGreater(self.fetch_all("SELECT level FROM user")[0][0], 1)
+
+    def test_requires_boolean_and_reason(self):
+        user_id = seed_user(self.db, discord_id="d1")
+        for body in ({"excluded": "no", "reason": "x"}, {"excluded": True}):
+            response, role = self.post(user_id, body, {"discord": True})
+            self.assertEqual(response.status_code, 400)
+            role.assert_not_called()
+
+
+@skip_unless_integration
+class AdminSkinAndLogTests(IntegrationTestCase):
+    def test_granted_skin_is_recorded_and_logged_with_names(self):
+        steam_id = "76561198000000077"
+        user_id = seed_user(
+            self.db, steam_id=steam_id, discord_id="d1", name="Winner"
+        )
+        other_id = seed_user(self.db, discord_id="d2", name="Other")
+        seed_user(self.db, steam_id=harness.ADMIN_STEAM_ID, name="Boss")
+        headers = harness.admin_session(self.client)
+        with patch(
+            "app.api.admin.routes.valkey_manager.gameserver_command",
+            return_value=({"ok": True}, 200),
+        ):
+            for _ in range(2):
+                response = self.client.post(
+                    "/api/admin/ttt/season-skin",
+                    json={
+                        "steam_id64": steam_id,
+                        "season": 2,
+                        "tier": 4,
+                        "reason": "event",
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(response.status_code, 200, response.get_json())
+
+        detail = self.client.get(f"/api/admin/players/{user_id}").get_json()
+        self.assertEqual(detail["season_skins"], [{"season": 2, "tier": 4}])
+
+        log = self.client.get(
+            f"/api/admin/audit-log?user_id={user_id}&limit=1"
+        ).get_json()
+        self.assertTrue(log["has_more"])
+        entry = log["entries"][0]
+        self.assertEqual(entry["admin_name"], "Boss")
+        self.assertEqual(entry["player_name"], "Winner")
+        self.assertEqual(entry["player_id"], user_id)
+
+        older = self.client.get(
+            f"/api/admin/audit-log?user_id={user_id}&before={entry['id']}"
+        ).get_json()
+        self.assertEqual(len(older["entries"]), 1)
+        self.assertFalse(older["has_more"])
+        self.assertEqual(
+            self.client.get(f"/api/admin/audit-log?user_id={other_id}").get_json()[
+                "entries"
+            ],
+            [],
+        )
