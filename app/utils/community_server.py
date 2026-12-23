@@ -50,6 +50,7 @@ def clean_catalog(raw):
             "players": int(game.get("players") or 0),
             "join": _text(game.get("join"), 1000),
             "access": _text(game.get("access"), 32),
+            "port": int(game.get("port") or 0) or None,
         })
     if not games or any(not game["id"] or not game["display_name"] for game in games):
         raise ValueError("invalid catalog")
@@ -367,7 +368,7 @@ def describe_server(state, now):
         "game": game,
         "next_game": desired["display_name"] if switching else None,
         "players": state["players"] if status == "online" else 0,
-        "address": Config.COMMUNITY_SERVER_HOST,
+        "address": Config.COMMUNITY_SERVER_HOST + (f":{game['port']}" if game and game.get("port") else ""),
     }
 
 

@@ -91,6 +91,13 @@ class SyncTests(CommunityServerCase):
         self.assertEqual(body["options"], [])
         self.assertIsNone(body["vote"])
 
+    def test_address_has_a_port_only_where_players_need_it(self):
+        self.sync()
+        self.assertEqual(self.status()["server"]["address"], "play.firephenix.de")
+        palworld = {"id": "palworld", "display_name": "Palworld", "players": 16, "access": "password", "port": 8211}
+        self.sync(active="palworld", catalog={"groups": {}, "games": [palworld]})
+        self.assertEqual(self.status()["server"]["address"], "play.firephenix.de:8211")
+
     def test_token_is_required(self):
         from app.config import Config
         self.assertEqual(self.sync(token="wrong").status_code, 401)
