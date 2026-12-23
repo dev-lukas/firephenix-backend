@@ -86,12 +86,19 @@ class Config:
     GAMESERVER_OFFLINE_AFTER_SECONDS = 120
     # A Minecraft name is on the whitelist this long before it must be confirmed.
     MINECRAFT_CONFIRM_DAYS = 7
-    # A vote starts when the game was not played for a while or enough people ask.
-    GAME_VOTE_QUIET_DAYS = 14
+    # The server is off until a vote picks a game, and again when nobody plays it.
+    GAMESERVER_SLEEP_AFTER_DAYS = 5
+    # The website announces that this many days ahead.
+    GAMESERVER_SLEEP_NOTICE_DAYS = 2
+    # Waking up includes the first download of a game.
+    GAMESERVER_WAKE_UP_MINUTES = 60
+    # A vote starts when enough people ask for one.
     GAME_VOTE_REQUESTS_NEEDED = 4
     GAME_VOTE_REQUEST_VALID_DAYS = 30
-    GAME_VOTE_PAUSE_DAYS = 7
+    # So that groups do not keep replacing each other's game. Going to sleep ends this early.
+    GAME_KEEP_DAYS = 30
     GAME_VOTE_HOURS = 72
+    GAME_VOTE_HOURS_ASLEEP = 48
     GAME_VARIANT_VOTE_HOURS = 24
     # Playing is open to every linked account, deciding is for regulars.
     GAME_VOTE_MIN_LEVEL = 6

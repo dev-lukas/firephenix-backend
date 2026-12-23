@@ -1,4 +1,4 @@
-"""Community game server: status and votes for the website, sync for the VM."""
+"""Community game server: status and votes for the website, sync for the VM and its host."""
 
 import json
 import secrets
@@ -67,7 +67,8 @@ def cast_vote():
         if not vote or vote["id"] != payload.get("vote_id"):
             db.conn.commit()
             return jsonify({"error": "Diese Abstimmung ist schon vorbei."}), 409
-        if not set(options) <= set(vote["options"]):
+        world = {server.KEEP_WORLD, server.NEW_WORLD} if vote["ask_world"] else set()
+        if not set(options) <= set(vote["options"]) | world or world and world <= set(options):
             db.conn.commit()
             return jsonify({"error": "Ungültige Auswahl."}), 400
         db.cursor.execute(
@@ -115,20 +116,45 @@ def request_vote():
         db.close()
 
 
-@community_server_bp.route("/api/gameservers/agent/sync", methods=["POST"])
-@handle_errors
-def agent_sync():
-    """The VM reports what it runs and gets back what it should run."""
+def _agent_refusal():
+    """The answer to anybody but our own game server, or None."""
     if not Config.GAMESERVER_AGENT_TOKEN:
         return jsonify({"error": "Not configured"}), 503
     provided = request.headers.get("Authorization", "").removeprefix("Bearer ")
     if not secrets.compare_digest(provided.encode(), Config.GAMESERVER_AGENT_TOKEN.encode()):
         return jsonify({"error": "Unauthorized"}), 401
+    return None
+
+
+@community_server_bp.route("/api/gameservers/agent/power")
+@handle_errors
+def agent_power():
+    """Tells the VM's host whether the VM should be on."""
+    refusal = _agent_refusal()
+    if refusal:
+        return refusal
+    db = DatabaseManager()
+    try:
+        state = server.advance(db)
+        db.conn.commit()
+        return jsonify({"on": bool(state["awake_since"])})
+    finally:
+        db.close()
+
+
+@community_server_bp.route("/api/gameservers/agent/sync", methods=["POST"])
+@handle_errors
+def agent_sync():
+    """The VM reports what it runs and gets back what it should run."""
+    refusal = _agent_refusal()
+    if refusal:
+        return refusal
 
     payload = request.get_json(silent=True) or {}
     try:
         catalog = server.clean_catalog(payload["catalog"])
         players = max(0, int(payload.get("players") or 0))
+        worlds = [str(game) for game in payload.get("worlds") or [] if server.find_game(catalog, game)]
         online = sorted({str(uuid.UUID(player)) for player in payload.get("online") or []})[:200]
     except (AttributeError, KeyError, TypeError, ValueError):
         return jsonify({"error": "Invalid report"}), 400
@@ -144,17 +170,19 @@ def agent_sync():
             """UPDATE gameserver_state
             SET catalog = %s, active_game = %s, desired_game = COALESCE(desired_game, %s),
                 running = %s, players = %s, online = %s, join_password = %s, reported_at = %s,
-                quiet_since = %s
+                quiet_since = %s, worlds = %s
             WHERE id = 1""",
             (
                 json.dumps(catalog), active, active, bool(payload.get("running")), players, json.dumps(online),
                 str(password)[:64] if password else None, now,
-                now if players or not before["quiet_since"] else before["quiet_since"],
+                now if players or not before["quiet_since"] else before["quiet_since"], json.dumps(worlds),
             ),
         )
         state = server.advance(db, now)
+        wanted = state["desired_game"] if state["awake_since"] else None
         body = {
-            "game": state["desired_game"] if server.find_game(catalog, state["desired_game"]) else None,
+            "game": wanted if server.find_game(catalog, wanted) else None,
+            "new_world": state["new_world"] if state["awake_since"] else None,
             "whitelist": server.whitelist(db),
             "codes": server.codes_to_send(db, online, set(online) - set(before["online"]), now),
         }

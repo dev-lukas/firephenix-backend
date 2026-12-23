@@ -53,6 +53,24 @@ class CommunityServerCase(IntegrationTestCase):
             headers={"Authorization": f"Bearer {token}"},
         )
 
+    def wake(self, game="mc-vanilla", hours_ago=2, chosen_days_ago=31):
+        """The server is on, by default with a game old enough for a new vote."""
+        from app.utils.database import DatabaseManager
+        db = DatabaseManager()
+        state = self.server.lock_state(db)
+        self.server.wake_up(db, state, game, self.now - timedelta(hours=hours_ago))
+        db.cursor.execute(
+            "UPDATE gameserver_state SET chosen_at = %s", (self.now - timedelta(days=chosen_days_ago),)
+        )
+        db.conn.commit()
+        db.close()
+
+    def power(self, token=TOKEN):
+        return self.client.get("/api/gameservers/agent/power", headers={"Authorization": f"Bearer {token}"})
+
+    def is_on(self):
+        return self.power().get_json()["on"]
+
     def member(self, number, linked=True, level=6):
         steam_id = str(76561198100000000 + number)
         seed_user(self.db, steam_id=steam_id, discord_id=f"d{number}" if linked else None, name=f"User {number}",
@@ -86,15 +104,18 @@ class CommunityServerCase(IntegrationTestCase):
 class SyncTests(CommunityServerCase):
     def test_nothing_reported_yet(self):
         body = self.status()
-        self.assertEqual(body["server"]["status"], "offline")
+        self.assertEqual(body["server"]["status"], "sleeping")
         self.assertIsNone(body["server"]["game"])
         self.assertEqual(body["options"], [])
+        self.assertFalse(self.is_on())
         self.assertIsNone(body["vote"])
 
     def test_address_has_a_port_only_where_players_need_it(self):
+        self.wake()
         self.sync()
         self.assertEqual(self.status()["server"]["address"], "play.firephenix.de")
         palworld = {"id": "palworld", "display_name": "Palworld", "players": 16, "access": "password", "port": 8211}
+        self.wake("palworld")
         self.sync(active="palworld", catalog={"groups": {}, "games": [palworld]})
         self.assertEqual(self.status()["server"]["address"], "play.firephenix.de:8211")
 
@@ -103,7 +124,9 @@ class SyncTests(CommunityServerCase):
         self.assertEqual(self.sync(token="wrong").status_code, 401)
         self.assertEqual(self.sync(token="").status_code, 401)
         self.assertEqual(self.sync(token="ü").status_code, 401)
+        self.assertEqual(self.power(token="wrong").status_code, 401)
         with patch.object(Config, "GAMESERVER_AGENT_TOKEN", None):
+            self.assertEqual(self.power(token="None").status_code, 503)
             self.assertEqual(self.sync(token="None").status_code, 503)
             self.assertEqual(self.sync(token="").status_code, 503)
 
@@ -114,7 +137,8 @@ class SyncTests(CommunityServerCase):
         self.assertEqual(self.status()["options"], [])
 
     def test_report_is_shown_and_running_game_is_kept(self):
-        self.assertEqual(self.sync(players=3).get_json(), {"game": "mc-vanilla", "whitelist": [], "codes": []})
+        self.wake()
+        self.assertEqual(self.sync(players=3).get_json(), {"game": "mc-vanilla", "new_world": None, "whitelist": [], "codes": []})
         body = self.status()
         self.assertEqual(body["server"]["status"], "online")
         self.assertEqual(body["server"]["game"]["display_name"], "Vanilla")
@@ -122,11 +146,13 @@ class SyncTests(CommunityServerCase):
         self.assertEqual([option["id"] for option in body["options"]], ["minecraft", "terraria"])
 
     def test_game_stopped_on_the_vm_is_offline(self):
+        self.wake()
         self.sync()
         self.sync(active=None, running=False)
         self.assertEqual(self.status()["server"]["status"], "offline")
 
     def test_silent_vm_counts_as_offline(self):
+        self.wake()
         self.sync(players=3)
         self.pass_time(minutes=3)
         server = self.status()["server"]
@@ -140,9 +166,229 @@ class SyncTests(CommunityServerCase):
 
 
 @skip_unless_integration
+class SleepTests(CommunityServerCase):
+    """Off is the normal state; a vote switches the server on, an empty week off."""
+
+    def setUp(self):
+        super().setUp()
+        self.sync(active=None, running=False)
+
+    def play(self, days, players=0):
+        for _ in range(days):
+            self.pass_time(days=1)
+            self.sync(players=players)
+
+    def test_vote_wakes_the_server_and_it_starts_the_winner(self):
+        members = self.start_vote()
+        body = self.status()
+        self.assertEqual(body["server"]["status"], "sleeping")
+        self.assertEqual(body["vote"]["ends_at"], self.server.iso(self.now + timedelta(hours=48)))
+        for who in members:
+            self.vote(who, "terraria")
+        self.pass_time(hours=47)
+        self.assertFalse(self.is_on())
+        self.assertIsNone(self.sync(active=None, running=False).get_json()["game"])
+        # Nobody looks at the website; the question of the host alone ends the vote.
+        self.pass_time(hours=1)
+        self.assertTrue(self.is_on())
+        server = self.status()["server"]
+        self.assertEqual((server["status"], server["game"]["id"], server["next_game"]), ("starting", "terraria", None))
+        self.assertEqual(self.sync(active=None, running=False).get_json()["game"], "terraria")
+        self.assertEqual(self.status()["server"]["status"], "starting")
+        self.sync(active="terraria")
+        self.assertEqual(self.status()["server"]["status"], "online")
+
+    def test_variant_vote_comes_before_waking_up(self):
+        members = self.start_vote()
+        for who in members:
+            self.vote(who, "minecraft")
+        self.pass_time(hours=48)
+        self.assertFalse(self.is_on())
+        self.assertEqual(self.status()["vote"]["ends_at"], self.server.iso(self.now + timedelta(hours=24)))
+        self.vote(members[0], "mc-vanilla")
+        self.pass_time(hours=24)
+        self.assertTrue(self.is_on())
+
+    def test_draw_is_decided_by_chance(self):
+        self.db.cursor.execute("UPDATE gameserver_state SET desired_game = 'mc-vanilla'")
+        self.db.conn.commit()
+        members = self.start_vote()
+        for who, choice in zip(members, ("terraria", "terraria", "minecraft", "minecraft")):
+            self.vote(who, choice)
+        # The last game gets no advantage, because it was left alone.
+        self.assertEqual(self.status()["vote"]["draw"], {"stays": None})
+        self.pass_time(hours=48)
+        with patch.object(self.server.secrets, "choice", side_effect=lambda tied: tied[-1]) as choice:
+            self.assertTrue(self.is_on())
+        choice.assert_called_once_with(["minecraft", "terraria"])
+        self.assertEqual(self.sync(active=None, running=False).get_json()["game"], "terraria")
+
+    def test_too_few_voters_leave_it_off_and_a_new_vote_needs_no_pause(self):
+        members = self.start_vote()
+        self.vote(members[0], "terraria")
+        self.pass_time(hours=48)
+        self.assertFalse(self.is_on())
+        self.assertIsNone(self.status()["requests"]["possible_from"])
+        for who in members:
+            self.ask(who)
+        self.assertIsNotNone(self.status()["vote"])
+
+    def test_empty_server_goes_to_sleep_and_says_so_before(self):
+        self.wake(hours_ago=0)
+        self.play(4, players=1)
+        self.play(2)
+        self.assertIsNone(self.status()["server"]["sleeps_from"])
+        self.play(1)
+        self.assertEqual(self.status()["server"]["sleeps_from"], self.server.iso(self.now + timedelta(days=2)))
+        self.play(1)
+        self.assertTrue(self.is_on())
+        self.play(1)
+        self.assertFalse(self.is_on())
+        self.assertIsNone(self.sync().get_json()["game"])
+        server = self.status()["server"]
+        self.assertEqual((server["status"], server["game"], server["players"]), ("sleeping", None, 0))
+
+    def test_one_player_starts_the_five_days_again(self):
+        self.wake(hours_ago=0)
+        self.play(4)
+        self.play(1, players=1)
+        self.play(4)
+        self.assertTrue(self.is_on())
+
+    def test_server_stays_on_during_a_vote(self):
+        self.wake(hours_ago=0)
+        self.play(4)
+        members = self.start_vote()
+        self.play(2)
+        body = self.status()
+        self.assertIsNone(body["server"]["sleeps_from"])
+        self.assertTrue(self.is_on())
+        for who in members:
+            self.vote(who, "terraria")
+        self.play(1)
+        self.assertEqual(self.sync().get_json()["game"], "terraria")
+        self.assertTrue(self.is_on())
+
+    def test_wishes_made_during_the_month_count_once_it_sleeps(self):
+        members = self.start_vote()
+        for who in members:
+            self.vote(who, "terraria")
+        self.pass_time(hours=48)
+        self.assertTrue(self.is_on())
+        for who in members:
+            self.assertIsNone(self.ask(who).get_json()["vote"])
+        self.pass_time(days=5)
+        self.assertFalse(self.is_on())
+        self.assertIsNotNone(self.status()["vote"])
+
+    def test_server_that_never_comes_up_is_offline_and_sleeps_again(self):
+        self.wake(hours_ago=0)
+        self.pass_time(minutes=59)
+        self.assertEqual(self.status()["server"]["status"], "starting")
+        self.pass_time(minutes=2)
+        self.assertEqual(self.status()["server"]["status"], "offline")
+        self.pass_time(days=5)
+        self.assertFalse(self.is_on())
+
+
+@skip_unless_integration
+class NewWorldTests(CommunityServerCase):
+    def setUp(self):
+        super().setUp()
+        self.wake()
+        self.sync(worlds=["mc-vanilla", "terraria", "unknown"])
+
+    def win(self, option):
+        members = self.start_vote()
+        for who in members:
+            self.vote(who, option)
+        self.pass_time(hours=72)
+        return members
+
+    def decide(self, members, *ballots):
+        self.status()
+        for who, ballot in zip(members, ballots):
+            self.assertEqual(self.vote(who, *ballot).status_code, 200)
+        self.pass_time(hours=24)
+        return self.sync(worlds=["mc-vanilla", "terraria"]).get_json()
+
+    def test_saved_world_is_asked_about(self):
+        members = self.win("terraria")
+        vote = self.status()["vote"]
+        self.assertEqual((vote["group"]["name"], [o["id"] for o in vote["options"]]), ("Terraria", ["terraria"]))
+        self.assertEqual(vote["world"], {"keep": 0, "new": 0, "games": ["terraria"]})
+        self.assertEqual(self.vote(members[0], "world:keep", "world:new").status_code, 400)
+        self.assertEqual(self.vote(members[0], "world:new").get_json()["vote"]["world"]["new"], 1)
+        answer = self.decide(members, ["world:new"], ["world:new"], ["world:keep"])
+        self.assertEqual(answer["game"], "terraria")
+        order = answer["new_world"]
+        self.assertRegex(order, r"^[0-9a-f]{16}$")
+        self.assertEqual(self.sync(active="terraria").get_json()["new_world"], order)
+
+    def test_running_game_can_win_a_new_world_and_another_month(self):
+        self.wake("terraria")
+        self.sync(active="terraria", worlds=["terraria"])
+        answer = self.decide(self.win("terraria"), ["world:new"])
+        self.assertEqual(answer["game"], "terraria")
+        self.assertIsNotNone(answer["new_world"])
+        self.assertEqual(self.status()["requests"]["possible_from"], self.server.iso(self.now + timedelta(days=30)))
+
+    def test_tie_keeps_the_world(self):
+        answer = self.decide(self.win("terraria"), ["world:new"], ["world:keep"])
+        self.assertEqual((answer["game"], answer["new_world"]), ("terraria", None))
+
+    def test_variant_and_world_are_one_vote(self):
+        members = self.win("minecraft")
+        vote = self.status()["vote"]
+        self.assertEqual((len(vote["options"]), vote["world"]["games"]), (2, ["mc-vanilla"]))
+        answer = self.decide(members, ["mc-vanilla", "world:new"], ["mc-vanilla", "world:new"])
+        self.assertEqual(answer["game"], "mc-vanilla")
+        self.assertIsNotNone(answer["new_world"])
+
+    def test_variant_without_a_world_needs_no_order(self):
+        answer = self.decide(self.win("minecraft"), ["mc-cobblemon", "world:new"])
+        self.assertEqual((answer["game"], answer["new_world"]), ("mc-cobblemon", None))
+
+    def test_first_time_of_a_game_asks_nothing(self):
+        self.sync(worlds=["mc-vanilla"])
+        self.win("terraria")
+        self.assertIsNone(self.status()["vote"])
+        self.assertEqual(self.sync().get_json()["game"], "terraria")
+
+    def test_first_vote_does_not_know_the_question(self):
+        members = self.start_vote()
+        self.assertIsNone(self.status()["vote"]["world"])
+        self.assertEqual(self.vote(members[0], "world:new").status_code, 400)
+
+    def test_admin_orders_a_new_world(self):
+        def admin(path, body):
+            return self.client.post(f"/api/admin/community-server/{path}", json=body,
+                                    headers=harness.admin_session(self.client)).get_json()
+
+        def order():
+            return self.sync(worlds=["mc-vanilla", "terraria"]).get_json()["new_world"]
+
+        games = admin("game", {"game": "terraria", "new_world": True})["games"]
+        self.assertEqual({game["id"]: game["has_world"] for game in games},
+                         {"mc-cobblemon": False, "mc-vanilla": True, "terraria": True})
+        first = order()
+        self.assertIsNotNone(first)
+        # Off and on again must not lose an order the VM did not get to.
+        admin("power", {"on": False})
+        self.assertIsNone(order())
+        admin("power", {"on": True})
+        self.assertEqual(order(), first)
+        admin("game", {"game": "terraria"})
+        self.assertIsNone(order())
+        entries = self.client.get("/api/admin/audit-log").get_json()["entries"]
+        self.assertIn("community_new_world", [entry["action"] for entry in entries])
+
+
+@skip_unless_integration
 class VoteTests(CommunityServerCase):
     def setUp(self):
         super().setUp()
+        self.wake()
         self.sync()
 
     def test_enough_requests_start_a_vote(self):
@@ -162,22 +408,6 @@ class VoteTests(CommunityServerCase):
             self.ask(who)
         self.pass_time(days=31)
         self.assertEqual(self.ask(members[3]).get_json()["requests"]["count"], 1)
-
-    def test_quiet_server_starts_a_vote_but_played_one_does_not(self):
-        for _ in range(20):
-            self.pass_time(days=1)
-            self.sync(players=1)
-        self.assertIsNone(self.status()["vote"])
-        self.pass_time(days=13)
-        self.sync()
-        self.assertIsNone(self.status()["vote"])
-        self.pass_time(days=1)
-        self.sync()
-        self.assertIsNotNone(self.status()["vote"])
-
-    def test_unreachable_server_starts_no_vote(self):
-        self.pass_time(days=30)
-        self.assertIsNone(self.status()["vote"])
 
     def test_who_may_vote(self):
         self.start_vote()
@@ -247,25 +477,41 @@ class VoteTests(CommunityServerCase):
         self.assertEqual(self.sync().get_json()["game"], "mc-vanilla")
         self.assertIsNone(self.status()["vote"])
 
-    def test_tie_keeps_the_current_game(self):
+    def test_draw_keeps_the_running_game(self):
         members = self.start_vote()
+        self.assertIsNone(self.status()["vote"]["draw"])
         for who, choice in zip(members, ("terraria", "terraria", "minecraft", "minecraft")):
             self.vote(who, choice)
+        self.assertEqual(self.status()["vote"]["draw"], {"stays": "Minecraft"})
         self.pass_time(hours=73)
         self.assertEqual(self.status()["vote"]["group"]["id"], "minecraft")
         self.pass_time(hours=25)
         self.assertEqual(self.sync().get_json()["game"], "mc-vanilla")
 
-    def test_pause_after_a_vote(self):
+    def test_chosen_game_stays_for_a_month(self):
         members = self.start_vote()
         for who in members:
             self.vote(who, "terraria")
         self.pass_time(hours=73)
-        for who in members:
-            self.assertIsNone(self.ask(who).get_json()["vote"])
-        self.assertIsNotNone(self.status()["requests"]["possible_from"])
-        self.pass_time(days=7)
+        self.assertEqual(self.sync().get_json()["game"], "terraria")
+        until = self.server.iso(self.now + timedelta(days=30))
+        for day in range(29):
+            self.pass_time(days=1)
+            self.sync(active="terraria", players=2)
+            if day == 9:
+                for who in members:
+                    self.assertIsNone(self.ask(who).get_json()["vote"])
+            self.assertEqual(self.status()["requests"]["possible_from"], until)
+            self.assertIsNone(self.status()["vote"])
+        self.pass_time(days=1)
+        self.sync(active="terraria", players=2)
         self.assertIsNotNone(self.status()["vote"])
+
+    def test_vote_without_a_result_starts_no_new_month(self):
+        self.start_vote()
+        self.pass_time(hours=73)
+        body = self.status()
+        self.assertEqual((body["vote"], body["requests"]["possible_from"]), (None, None))
 
     def test_vote_is_closed_only_once_with_many_requests(self):
         members = self.start_vote()
@@ -399,6 +645,7 @@ class MinecraftTests(CommunityServerCase):
         self.assertEqual(self.enter(self.member(2, linked=False), "Anna").status_code, 403)
 
     def test_tells_whether_a_code_can_arrive(self):
+        self.wake()
         who = self.member(1)
         ready = lambda: who[0].get(MINECRAFT).get_json()["server"]["ready"]
         self.assertFalse(ready())
@@ -426,6 +673,7 @@ class AdminTests(CommunityServerCase):
 
     def setUp(self):
         super().setUp()
+        self.wake()
         self.sync()
 
     def admin(self, path, body):
@@ -434,7 +682,7 @@ class AdminTests(CommunityServerCase):
     def test_only_admins(self):
         client, headers = self.member(1)
         self.assertEqual(client.get(self.BASE).status_code, 403)
-        for path in ("game", "vote", "minecraft"):
+        for path in ("game", "power", "vote", "minecraft"):
             self.assertEqual(client.post(f"{self.BASE}/{path}", json={}, headers=headers).status_code, 403)
             harness.admin_session(self.client)
             self.assertEqual(self.client.post(f"{self.BASE}/{path}", json={}).status_code, 403)
@@ -443,6 +691,27 @@ class AdminTests(CommunityServerCase):
         self.assertEqual(self.admin("game", {"game": "nope"}).status_code, 400)
         self.assertEqual(self.admin("game", {"game": "terraria"}).get_json()["desired_game"], "terraria")
         self.assertEqual(self.sync().get_json()["game"], "terraria")
+
+    def test_power(self):
+        self.assertEqual(self.admin("power", {"on": "yes"}).status_code, 400)
+        self.assertEqual(self.admin("power", {"on": False}).get_json()["server"]["status"], "sleeping")
+        self.assertFalse(self.is_on())
+        self.assertEqual(self.admin("power", {"on": True}).get_json()["desired_game"], "mc-vanilla")
+        self.assertTrue(self.is_on())
+        self.admin("power", {"on": False})
+        self.admin("game", {"game": "terraria"})
+        self.assertTrue(self.is_on())
+        self.db.cursor.execute("UPDATE gameserver_state SET desired_game = NULL, awake_since = NULL")
+        self.db.conn.commit()
+        self.assertEqual(self.admin("power", {"on": True}).status_code, 409)
+
+    def test_admin_choice_starts_the_month_and_admins_may_still_start_a_vote(self):
+        self.admin("game", {"game": "terraria"})
+        until = self.server.iso(self.now + timedelta(days=30))
+        self.pass_time(days=1)
+        self.admin("power", {"on": True})
+        self.assertEqual(self.status()["requests"]["possible_from"], until)
+        self.assertIsNotNone(self.admin("vote", {"action": "start"}).get_json()["vote"])
 
     def test_vote_controls(self):
         self.assertEqual(self.admin("vote", {"action": "finish"}).status_code, 409)

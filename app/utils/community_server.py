@@ -1,7 +1,8 @@
 """The community game server: one game at a time, picked by vote.
 
-The VM runs the game and calls in every few seconds; everything here only
-decides what it should run and who may join. ``advance`` moves votes forward and
+It is off until a vote picks a game, and goes off again when nobody plays. The
+VM runs the game and calls in every few seconds, and its host asks whether the
+VM should be on; everything here only decides that and who may join. ``advance`` moves votes forward and
 is called on every request, so no scheduler is needed.
 """
 
@@ -13,8 +14,11 @@ from app.config import Config
 
 STATE_COLUMNS = (
     "catalog", "active_game", "desired_game", "running", "players", "online",
-    "join_password", "reported_at", "quiet_since",
+    "join_password", "reported_at", "quiet_since", "awake_since", "chosen_at",
+    "worlds", "new_world",
 )
+# Ballot entries of the question whether to go on in the saved world.
+KEEP_WORLD, NEW_WORLD = "world:keep", "world:new"
 
 
 def utc_now():
@@ -94,33 +98,54 @@ def lock_state(db):
     state["catalog"] = json.loads(state["catalog"]) if state["catalog"] else {"groups": {}, "games": []}
     state["running"] = bool(state["running"])
     state["online"] = json.loads(state["online"]) if state["online"] else []
+    state["worlds"] = json.loads(state["worlds"]) if state["worlds"] else []
     return state
 
 
 def open_round(db):
     db.cursor.execute(
-        "SELECT id, group_id, options, ends_at FROM game_round WHERE status = 'open' ORDER BY id DESC LIMIT 1"
+        "SELECT id, group_id, options, ends_at, ask_world FROM game_round WHERE status = 'open' ORDER BY id DESC LIMIT 1"
     )
     row = db.cursor.fetchone()
     if not row:
         return None
-    return {"id": row[0], "group": row[1], "options": json.loads(row[2]), "ends_at": row[3]}
+    return {"id": row[0], "group": row[1], "options": json.loads(row[2]), "ends_at": row[3],
+            "ask_world": bool(row[4])}
 
 
-def start_round(db, options, now, group=None):
-    hours = Config.GAME_VARIANT_VOTE_HOURS if group else Config.GAME_VOTE_HOURS
+def start_round(db, state, options, now, group=None, ask_world=False):
+    if group:
+        hours = Config.GAME_VARIANT_VOTE_HOURS
+    else:
+        hours = Config.GAME_VOTE_HOURS if state["awake_since"] else Config.GAME_VOTE_HOURS_ASLEEP
     db.cursor.execute(
-        "INSERT INTO game_round (group_id, options, started_at, ends_at) VALUES (%s, %s, %s, %s)",
-        (group, json.dumps(options), now, now + timedelta(hours=hours)),
+        "INSERT INTO game_round (group_id, options, ask_world, started_at, ends_at) VALUES (%s, %s, %s, %s, %s)",
+        (group, json.dumps(options), ask_world, now, now + timedelta(hours=hours)),
     )
     db.cursor.execute("DELETE FROM game_vote_request")
 
 
-def set_desired_game(db, state, game_id, now):
+def wake_up(db, state, game_id, now, new_world=False):
+    """Run this game, and switch the server on for it if necessary.
+
+    new_world orders a fresh world; None leaves an earlier order as it is.
+    """
+    if new_world is not None:
+        # The VM carries out every order once, so each needs a name of its own.
+        state["new_world"] = secrets.token_hex(8) if new_world else None
+    state["desired_game"], state["quiet_since"], state["chosen_at"] = game_id, now, now
+    state["awake_since"] = state["awake_since"] or now
     db.cursor.execute(
-        "UPDATE gameserver_state SET desired_game = %s, quiet_since = %s WHERE id = 1", (game_id, now)
+        """UPDATE gameserver_state
+        SET desired_game = %s, quiet_since = %s, chosen_at = %s, awake_since = %s, new_world = %s
+        WHERE id = 1""",
+        (game_id, now, now, state["awake_since"], state["new_world"]),
     )
-    state["desired_game"], state["quiet_since"] = game_id, now
+
+
+def go_to_sleep(db, state):
+    state["awake_since"] = None
+    db.cursor.execute("UPDATE gameserver_state SET awake_since = NULL WHERE id = 1")
 
 
 def count_votes(db, round_id):
@@ -133,56 +158,68 @@ def count_votes(db, round_id):
     return votes, db.cursor.fetchone()[0]
 
 
-def pick_winner(options, votes, current):
-    """Most votes win. On a tie the current game stays, then catalogue order."""
+def leaders(options, votes):
+    """The options with the most votes."""
     best = max((votes.get(option, 0) for option in options), default=0)
-    tied = [option for option in options if votes.get(option, 0) == best]
-    return current if current in tied else (tied[0] if tied else None)
+    return [option for option in options if votes.get(option, 0) == best]
+
+
+def running_option(state, group):
+    """The running game as an option of this vote, or None while the server sleeps."""
+    game = find_game(state["catalog"], state["desired_game"]) if state["awake_since"] else None
+    if not game:
+        return None
+    return game["id"] if group else option_id(game)
+
+
+def pick_winner(options, votes, running):
+    """Most votes win. On a draw the running game stays, otherwise chance decides."""
+    tied = leaders(options, votes)
+    if running in tied:
+        return running
+    return secrets.choice(tied) if tied else None
 
 
 def finish_round(db, state, vote, now):
+    """Count the votes. A second vote may follow about the winner: which variant,
+    and whether to start a new world if there is a saved one."""
     catalog = state["catalog"]
-    current = find_game(catalog, state["desired_game"] or state["active_game"])
+    running = running_option(state, vote["group"])
     votes, voters = count_votes(db, vote["id"])
     winner = None
 
     if vote["group"]:
         # The group already won, so one of its variants is taken in any case.
         options = [game for game in vote["options"] if find_game(catalog, game)]
-        winner = pick_winner(options, votes, current["id"] if current else None)
+        winner = pick_winner(options, votes, running)
     elif voters >= Config.GAME_VOTE_MIN_VOTERS:
         known = vote_options(catalog)
         options = [option for option in vote["options"] if option in known]
-        winner = pick_winner(options, votes, option_id(current) if current else None)
+        winner = pick_winner(options, votes, running)
 
     db.cursor.execute(
         "UPDATE game_round SET status = 'closed', winner = %s, ends_at = %s WHERE id = %s",
         (winner, now, vote["id"]),
     )
     if winner is None:
-        # Nothing changes; wait the full time before asking again.
-        db.cursor.execute("UPDATE gameserver_state SET quiet_since = %s WHERE id = 1", (now,))
-        state["quiet_since"] = now
-    elif vote["group"] or find_game(catalog, winner):
-        set_desired_game(db, state, winner, now)
+        return
+    if vote["group"]:
+        fresh = votes.get(NEW_WORLD, 0) > votes.get(KEEP_WORLD, 0)
+        wake_up(db, state, winner, now, new_world=fresh and winner in state["worlds"])
+        return
+    games = group_games(catalog, winner) or [winner]
+    ask_world = any(game in state["worlds"] for game in games)
+    if len(games) > 1 or ask_world:
+        start_round(db, state, games, now, group=winner, ask_world=ask_world)
     else:
-        variants = group_games(catalog, winner)
-        if len(variants) > 1:
-            start_round(db, variants, now, group=winner)
-        else:
-            set_desired_game(db, state, variants[0], now)
+        wake_up(db, state, games[0], now)
 
 
-def last_round_end(db):
-    """End of the last vote that ran to its end; a cancelled one does not count."""
-    db.cursor.execute("SELECT MAX(ends_at) FROM game_round WHERE status = 'closed'")
-    return db.cursor.fetchone()[0]
-
-
-def next_vote_from(db):
-    """From when a new vote may start, or None if that is possible now or never was one."""
-    ended = last_round_end(db)
-    return ended + timedelta(days=Config.GAME_VOTE_PAUSE_DAYS) if ended else None
+def next_vote_from(state):
+    """Until when the running game is safe from a vote, or None while the server sleeps."""
+    if not state["awake_since"] or not state["chosen_at"]:
+        return None
+    return state["chosen_at"] + timedelta(days=Config.GAME_KEEP_DAYS)
 
 
 def count_requests(db, now):
@@ -199,8 +236,15 @@ def is_online(state, now):
     )
 
 
+def sleeps_from(state):
+    """When the server goes off if nobody plays until then, or None."""
+    if not state["awake_since"] or not state["quiet_since"]:
+        return None
+    return state["quiet_since"] + timedelta(days=Config.GAMESERVER_SLEEP_AFTER_DAYS)
+
+
 def advance(db, now=None):
-    """Lock the state, finish or start votes that are due and return the state.
+    """Lock the state, do what is due (votes, going to sleep) and return the state.
 
     The caller commits.
     """
@@ -213,17 +257,16 @@ def advance(db, now=None):
             finish_round(db, state, vote, now)
         return state
 
+    # Not during a vote: its winner would only switch the server on again.
+    if sleeps_from(state) and now >= sleeps_from(state):
+        go_to_sleep(db, state)
+
     options = vote_options(state["catalog"])
-    allowed_from = next_vote_from(db)
+    allowed_from = next_vote_from(state)
     if len(options) < 2 or (allowed_from and now < allowed_from):
         return state
-    quiet = (
-        is_online(state, now)
-        and state["quiet_since"]
-        and now - state["quiet_since"] >= timedelta(days=Config.GAME_VOTE_QUIET_DAYS)
-    )
-    if quiet or count_requests(db, now) >= Config.GAME_VOTE_REQUESTS_NEEDED:
-        start_round(db, options, now)
+    if count_requests(db, now) >= Config.GAME_VOTE_REQUESTS_NEEDED:
+        start_round(db, state, options, now)
     return state
 
 
@@ -339,12 +382,24 @@ def describe_vote(db, state):
     if not vote:
         return None
     votes, voters = count_votes(db, vote["id"])
+    tied = leaders(vote["options"], votes)
+    draw = len(tied) > 1 and votes.get(tied[0], 0) > 0
+    running = running_option(state, vote["group"])
     return {
         "id": vote["id"],
         "group": describe_option(state["catalog"], vote["group"]) if vote["group"] else None,
         "ends_at": iso(vote["ends_at"]),
         "voters": voters,
         "min_voters": None if vote["group"] else Config.GAME_VOTE_MIN_VOTERS,
+        # On a draw: the game that would stay, or None if chance would decide.
+        "draw": {
+            "stays": describe_option(state["catalog"], running)["name"] if running in tied else None,
+        } if draw else None,
+        "world": {
+            "keep": votes.get(KEEP_WORLD, 0),
+            "new": votes.get(NEW_WORLD, 0),
+            "games": [game for game in vote["options"] if game in state["worlds"]],
+        } if vote["ask_world"] else None,
         "options": [
             {**describe_option(state["catalog"], option), "votes": votes.get(option, 0)}
             for option in vote["options"]
@@ -353,16 +408,20 @@ def describe_vote(db, state):
 
 
 def describe_server(state, now):
-    online = is_online(state, now)
-    game = find_game(state["catalog"], state["active_game"])
+    awake = state["awake_since"]
+    # What an unreachable VM reported last may be a game from before it slept.
+    active = find_game(state["catalog"], state["active_game"]) if is_online(state, now) else None
     desired = find_game(state["catalog"], state["desired_game"])
-    switching = bool(online and desired and state["desired_game"] != state["active_game"])
-    if not online or not game:
-        status = "offline"
-    elif switching or not state["running"]:
+    switching = bool(active and desired and active != desired)
+    game = active or desired
+    if not awake:
+        status, game, switching = "sleeping", None, False
+    elif active and state["running"] and not switching:
+        status = "online"
+    elif active or now - awake <= timedelta(minutes=Config.GAMESERVER_WAKE_UP_MINUTES):
         status = "starting"
     else:
-        status = "online"
+        status = "offline"
     return {
         "status": status,
         "game": game,
@@ -402,11 +461,15 @@ def describe_me(db, state, steam_id, now):
 
 def describe(db, state, steam_id, now=None):
     now = now or utc_now()
-    allowed_from = next_vote_from(db)
+    allowed_from = next_vote_from(state)
+    vote = describe_vote(db, state)
+    sleeps = None if vote else sleeps_from(state)
+    if sleeps and now < sleeps - timedelta(days=Config.GAMESERVER_SLEEP_NOTICE_DAYS):
+        sleeps = None
     return {
-        "server": describe_server(state, now),
+        "server": {**describe_server(state, now), "sleeps_from": iso(sleeps)},
         "options": [describe_option(state["catalog"], option) for option in vote_options(state["catalog"])],
-        "vote": describe_vote(db, state),
+        "vote": vote,
         "vote_level": Config.GAME_VOTE_MIN_LEVEL,
         "requests": {
             "count": count_requests(db, now),

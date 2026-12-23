@@ -22,7 +22,10 @@ def _overview(db, state):
         **server.describe(db, state, None, now),
         "reported_at": server.iso(state["reported_at"]),
         "desired_game": state["desired_game"],
-        "games": [{"id": game["id"], "name": game["display_name"]} for game in state["catalog"]["games"]],
+        "games": [
+            {"id": game["id"], "name": game["display_name"], "has_world": game["id"] in state["worlds"]}
+            for game in state["catalog"]["games"]
+        ],
         "minecraft_accounts": [
             {
                 "steam_id": str(row[0]), "uuid": row[1], "name": row[2], "blocked": bool(row[3]),
@@ -56,16 +59,46 @@ def community_overview():
 @csrf_required
 @handle_errors
 def set_game():
-    game_id = (request.get_json(silent=True) or {}).get("game")
+    """Run a game, on request with a new world."""
+    payload = request.get_json(silent=True) or {}
+    game_id, new_world = payload.get("game"), payload.get("new_world") is True
+    action = "community_new_world" if new_world else "community_set_game"
     db = DatabaseManager()
     try:
         state = server.advance(db)
         game = server.find_game(state["catalog"], game_id)
         if not game:
-            return _admin_error(db, "community_set_game", {}, {"game": str(game_id)[:64]}, "Unbekanntes Spiel")
+            return _admin_error(db, action, {}, {"game": str(game_id)[:64]}, "Unbekanntes Spiel")
         before = state["desired_game"]
-        server.set_desired_game(db, state, game_id, server.utc_now())
-        _write_audit(db, "community_set_game", {}, {"before": before, "after": game_id}, "success")
+        server.wake_up(db, state, game_id, server.utc_now(), new_world=new_world)
+        _write_audit(db, action, {}, {"before": before, "after": game_id}, "success")
+        return _respond(db, state)
+    finally:
+        db.close()
+
+
+@admin_community_bp.route("/api/admin/community-server/power", methods=["POST"])
+@admin_required
+@csrf_required
+@handle_errors
+def set_power():
+    """Switch the server on with the last game, or off."""
+    on = (request.get_json(silent=True) or {}).get("on")
+    if not isinstance(on, bool):
+        return jsonify({"error": "Unbekannte Aktion"}), 400
+    action = "community_power_on" if on else "community_power_off"
+    db = DatabaseManager()
+    try:
+        state = server.advance(db)
+        game = server.find_game(state["catalog"], state["desired_game"])
+        if on and not game:
+            return _admin_error(db, action, {}, {}, "Wähle zuerst ein Spiel", 409)
+        # Already on: waking it again would restart the month of its game.
+        if on and not state["awake_since"]:
+            server.wake_up(db, state, game["id"], server.utc_now(), new_world=None)
+        elif not on:
+            server.go_to_sleep(db, state)
+        _write_audit(db, action, {}, {}, "success")
         return _respond(db, state)
     finally:
         db.close()
@@ -88,7 +121,7 @@ def control_vote():
             if vote or len(options) < 2:
                 message = "Es läuft schon eine Abstimmung" if vote else "Es gibt noch nicht genug Spiele"
                 return _admin_error(db, action, {}, {}, message, 409)
-            server.start_round(db, options, now)
+            server.start_round(db, state, options, now)
         elif command in ("finish", "cancel"):
             if not vote:
                 return _admin_error(db, action, {}, {}, "Es läuft keine Abstimmung", 409)
@@ -98,8 +131,6 @@ def control_vote():
                 db.cursor.execute(
                     "UPDATE game_round SET status = 'cancelled', ends_at = %s WHERE id = %s", (now, vote["id"])
                 )
-                # Otherwise a quiet server would open the next vote right away.
-                db.cursor.execute("UPDATE gameserver_state SET quiet_since = %s WHERE id = 1", (now,))
         else:
             db.conn.commit()
             return jsonify({"error": "Unbekannte Aktion"}), 400

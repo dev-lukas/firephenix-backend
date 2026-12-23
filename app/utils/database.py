@@ -543,7 +543,13 @@ class DatabaseManager:
                     online JSON NULL,
                     join_password VARCHAR(64) NULL,
                     reported_at DATETIME NULL,
-                    quiet_since DATETIME NULL
+                    quiet_since DATETIME NULL,
+                    -- Since when the server should be on; NULL means off.
+                    awake_since DATETIME NULL,
+                    chosen_at DATETIME NULL,
+                    -- Games with a saved world, and the order for a fresh one.
+                    worlds JSON NULL,
+                    new_world VARCHAR(32) NULL
                 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
             """)
             self.cursor.execute("INSERT IGNORE INTO gameserver_state (id) VALUES (1)")
@@ -552,6 +558,7 @@ class DatabaseManager:
                     id INT AUTO_INCREMENT PRIMARY KEY,
                     group_id VARCHAR(64) NULL,
                     options JSON NOT NULL,
+                    ask_world BOOLEAN NOT NULL DEFAULT 0,
                     status ENUM('open', 'closed', 'cancelled') NOT NULL DEFAULT 'open',
                     winner VARCHAR(64) NULL,
                     started_at DATETIME NOT NULL,
