@@ -12,6 +12,16 @@ ranking_top_bp = Blueprint('ranking_top', __name__)
 TOP_DIVISION = 6
 TTT_RECORD_MIN_ROUNDS = 10
 
+# One row per linked platform. Joining on platform and uid uses the primary keys; an
+# OR over both platforms compares every player with every row instead.
+RANKED_ACCOUNTS = """(
+    SELECT id, name, level, 'discord' AS platform, discord_id AS uid
+    FROM user WHERE COALESCE(ranking_disabled, 0) = 0 AND discord_id IS NOT NULL
+    UNION ALL
+    SELECT id, name, level, 'teamspeak', teamspeak_id
+    FROM user WHERE COALESCE(ranking_disabled, 0) = 0 AND teamspeak_id IS NOT NULL
+)"""
+
 @ranking_top_bp.route('/api/ranking/top', methods=['GET'])
 @handle_errors
 @limiter.limit("60 per minute")
@@ -72,64 +82,53 @@ def get_hall_of_fame():
         result = db.execute_query(sql)
         return [{'id': r[0], 'name': r[1], 'level': r[2], 'value': r[3]} for r in result] if result else []
 
-    longest_streak = query_top3("""
+    longest_streak = query_top3(f"""
         SELECT u.id, COALESCE(u.name,'Unknown'), u.level, MAX(ls.longest_streak) as val
-        FROM user u
-        INNER JOIN login_streak ls ON
-            (ls.platform='discord' AND ls.platform_uid=u.discord_id) OR
-            (ls.platform='teamspeak' AND ls.platform_uid=u.teamspeak_id)
-        WHERE COALESCE(u.ranking_disabled, 0) = 0
+        FROM {RANKED_ACCOUNTS} u
+        INNER JOIN login_streak ls ON ls.platform = u.platform AND ls.platform_uid = u.uid
         GROUP BY u.id, u.name, u.level
-        ORDER BY val DESC LIMIT 3
+        ORDER BY val DESC, u.id LIMIT 3
     """)
 
-    most_logins = query_top3("""
+    most_logins = query_top3(f"""
         SELECT u.id, COALESCE(u.name,'Unknown'), u.level, SUM(ls.logins) as val
-        FROM user u
-        INNER JOIN login_streak ls ON
-            (ls.platform='discord' AND ls.platform_uid=u.discord_id) OR
-            (ls.platform='teamspeak' AND ls.platform_uid=u.teamspeak_id)
-        WHERE COALESCE(u.ranking_disabled, 0) = 0
+        FROM {RANKED_ACCOUNTS} u
+        INNER JOIN login_streak ls ON ls.platform = u.platform AND ls.platform_uid = u.uid
         GROUP BY u.id, u.name, u.level
-        ORDER BY val DESC LIMIT 3
+        ORDER BY val DESC, u.id LIMIT 3
     """)
 
     # Achievements are computed from multiple sources, not a single table count.
     # We need to replicate the achievement calculation logic per user.
-    ach_query = """
+    ach_query = f"""
         SELECT
             u.id, COALESCE(u.name,'Unknown') as name, u.level,
             u.discord_id, u.teamspeak_id,
-            COALESCE(SUM(CASE WHEN t.platform='discord' THEN t.total_time ELSE 0 END) +
-                     SUM(CASE WHEN t.platform='teamspeak' THEN t.total_time ELSE 0 END), 0) as total_time,
-            (SELECT MAX(ls2.longest_streak) FROM login_streak ls2
-             WHERE (ls2.platform='discord' AND ls2.platform_uid=u.discord_id)
-                OR (ls2.platform='teamspeak' AND ls2.platform_uid=u.teamspeak_id)) as longest_streak,
-            (SELECT SUM(ls3.logins) FROM login_streak ls3
-             WHERE (ls3.platform='discord' AND ls3.platform_uid=u.discord_id)
-                OR (ls3.platform='teamspeak' AND ls3.platform_uid=u.teamspeak_id)) as total_logins,
-            (SELECT COUNT(DISTINCT CONCAT(ah.day_of_week,'_',ah.time_category))
-             FROM activity_heatmap ah
-             WHERE ((ah.platform='discord' AND ah.platform_uid=u.discord_id)
-                 OR (ah.platform='teamspeak' AND ah.platform_uid=u.teamspeak_id))
-               AND ah.activity_minutes > 0) as active_slots,
-            (SELECT COUNT(DISTINCT ah2.day_of_week)
-             FROM activity_heatmap ah2
-             WHERE ((ah2.platform='discord' AND ah2.platform_uid=u.discord_id)
-                 OR (ah2.platform='teamspeak' AND ah2.platform_uid=u.teamspeak_id))
-               AND ah2.activity_minutes > 0) as active_days,
+            COALESCE(dt.total_time, 0) + COALESCE(tt.total_time, 0) as total_time,
+            GREATEST(COALESCE(dl.longest_streak, 0), COALESCE(tl.longest_streak, 0)) as longest_streak,
+            COALESCE(dl.logins, 0) + COALESCE(tl.logins, 0) as total_logins,
+            heatmap.active_slots, heatmap.active_days,
             COALESCE(ttt.rounds_played, 0) as ttt_rounds_played,
             COALESCE(ttt.rounds_won, 0) as ttt_rounds_won,
             COALESCE(ttt.kills, 0) as ttt_kills
         FROM user u
-        LEFT JOIN time t ON
-            (t.platform='discord' AND t.platform_uid=u.discord_id) OR
-            (t.platform='teamspeak' AND t.platform_uid=u.teamspeak_id)
+        LEFT JOIN time dt ON dt.platform = 'discord' AND dt.platform_uid = u.discord_id
+        LEFT JOIN time tt ON tt.platform = 'teamspeak' AND tt.platform_uid = u.teamspeak_id
+        LEFT JOIN login_streak dl ON dl.platform = 'discord' AND dl.platform_uid = u.discord_id
+        LEFT JOIN login_streak tl ON tl.platform = 'teamspeak' AND tl.platform_uid = u.teamspeak_id
+        LEFT JOIN (
+            SELECT accounts.id,
+                COUNT(DISTINCT ah.day_of_week, ah.time_category) as active_slots,
+                COUNT(DISTINCT ah.day_of_week) as active_days
+            FROM {RANKED_ACCOUNTS} accounts
+            INNER JOIN activity_heatmap ah ON ah.platform = accounts.platform AND ah.platform_uid = accounts.uid
+            WHERE ah.activity_minutes > 0
+            GROUP BY accounts.id
+        ) heatmap ON heatmap.id = u.id
         LEFT JOIN ttt_player_stats ttt ON ttt.steam_id = u.steam_id
         WHERE COALESCE(u.ranking_disabled, 0) = 0
             AND (u.discord_id IS NOT NULL OR u.teamspeak_id IS NOT NULL OR ttt.steam_id IS NOT NULL)
-        GROUP BY u.id, u.name, u.level, u.discord_id, u.teamspeak_id,
-                 ttt.rounds_played, ttt.rounds_won, ttt.kills
+        ORDER BY u.id
     """
     ach_rows = db.execute_query(ach_query) or []
 
@@ -198,17 +197,14 @@ def get_hall_of_fame():
     scored.sort(key=lambda x: x['value'], reverse=True)
     most_achievements = scored[:3]
 
-    most_active_times = query_top3("""
+    most_active_times = query_top3(f"""
         SELECT u.id, COALESCE(u.name,'Unknown'), u.level,
             COUNT(DISTINCT CONCAT(ah.day_of_week,'_',ah.time_category)) as val
-        FROM user u
-        INNER JOIN activity_heatmap ah ON
-            (ah.platform='discord' AND ah.platform_uid=u.discord_id) OR
-            (ah.platform='teamspeak' AND ah.platform_uid=u.teamspeak_id)
-        WHERE COALESCE(u.ranking_disabled, 0) = 0
-            AND ah.activity_minutes > 0
+        FROM {RANKED_ACCOUNTS} u
+        INNER JOIN activity_heatmap ah ON ah.platform = u.platform AND ah.platform_uid = u.uid
+        WHERE ah.activity_minutes > 0
         GROUP BY u.id, u.name, u.level
-        ORDER BY val DESC LIMIT 3
+        ORDER BY val DESC, u.id LIMIT 3
     """)
 
     oldest_member = query_top3("""
@@ -217,45 +213,36 @@ def get_hall_of_fame():
         FROM user u
         WHERE COALESCE(u.ranking_disabled, 0) = 0
             AND u.created_at IS NOT NULL
-        ORDER BY u.created_at ASC LIMIT 3
+        ORDER BY u.created_at, u.id LIMIT 3
     """)
 
-    current_streak = query_top3("""
+    current_streak = query_top3(f"""
         SELECT u.id, COALESCE(u.name,'Unknown'), u.level, MAX(ls.current_streak) as val
-        FROM user u
-        INNER JOIN login_streak ls ON
-            (ls.platform='discord' AND ls.platform_uid=u.discord_id) OR
-            (ls.platform='teamspeak' AND ls.platform_uid=u.teamspeak_id)
-        WHERE COALESCE(u.ranking_disabled, 0) = 0
-            AND ls.last_login >= CURDATE() - INTERVAL 1 DAY
+        FROM {RANKED_ACCOUNTS} u
+        INNER JOIN login_streak ls ON ls.platform = u.platform AND ls.platform_uid = u.uid
+        WHERE ls.last_login >= CURDATE() - INTERVAL 1 DAY
         GROUP BY u.id, u.name, u.level
-        ORDER BY val DESC LIMIT 3
+        ORDER BY val DESC, u.id LIMIT 3
     """)
 
-    most_active_month = query_top3("""
+    most_active_month = query_top3(f"""
         SELECT u.id, COALESCE(u.name,'Unknown'), u.level, SUM(t.monthly_time) as val
-        FROM user u
-        INNER JOIN time t ON
-            (t.platform='discord' AND t.platform_uid=u.discord_id) OR
-            (t.platform='teamspeak' AND t.platform_uid=u.teamspeak_id)
-        WHERE COALESCE(u.ranking_disabled, 0) = 0
+        FROM {RANKED_ACCOUNTS} u
+        INNER JOIN time t ON t.platform = u.platform AND t.platform_uid = u.uid
         GROUP BY u.id, u.name, u.level
         HAVING val > 0
-        ORDER BY val DESC LIMIT 3
+        ORDER BY val DESC, u.id LIMIT 3
     """)
 
     def query_time_of_day(category):
         return query_top3(f"""
             SELECT u.id, COALESCE(u.name,'Unknown'), u.level, SUM(ah.activity_minutes) as val
-            FROM user u
-            INNER JOIN activity_heatmap ah ON
-                (ah.platform='discord' AND ah.platform_uid=u.discord_id) OR
-                (ah.platform='teamspeak' AND ah.platform_uid=u.teamspeak_id)
-            WHERE COALESCE(u.ranking_disabled, 0) = 0
-                AND ah.time_category = '{category}'
+            FROM {RANKED_ACCOUNTS} u
+            INNER JOIN activity_heatmap ah ON ah.platform = u.platform AND ah.platform_uid = u.uid
+            WHERE ah.time_category = '{category}'
             GROUP BY u.id, u.name, u.level
             HAVING val > 0
-            ORDER BY val DESC LIMIT 3
+            ORDER BY val DESC, u.id LIMIT 3
         """)
 
     def query_ttt(expression):
@@ -267,7 +254,7 @@ def get_hall_of_fame():
             WHERE COALESCE(u.ranking_disabled, 0) = 0
                 AND ttt.rounds_played >= {TTT_RECORD_MIN_ROUNDS}
             HAVING val > 0
-            ORDER BY val DESC LIMIT 3
+            ORDER BY val DESC, u.id LIMIT 3
         """)
 
     night_owl = query_time_of_day('night')
