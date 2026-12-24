@@ -287,6 +287,12 @@ class RankingSystem:
                 self.dc.time_tracker.remove_tracked_user(user_id)
             await self.valkey.set(payload.get('message_id'), json.dumps({'result': result}), ex=30)
 
+        elif command == 'remove_ignore_role':
+            # The periodic voice channel scan starts tracking the user again
+            result = await self.dc.remove_user_group(
+                int(payload.get('platform_id')), int(Config.DISCORD_EXCLUDED_ROLE_ID))
+            await self.valkey.set(payload.get('message_id'), json.dumps({'result': result}), ex=30)
+
         elif command == 'set_apex_channel':
             result = await self.dc.move_channel_apex(int(payload.get('channel_id')))
             await self.valkey.set(payload.get('message_id'), json.dumps({'result': result}), ex=30)
@@ -329,6 +335,13 @@ class RankingSystem:
                 asyncio.create_task(self.ts.force_user_validation())
             json_data = json.dumps({'result': result, **response} if isinstance(response, dict) else {'result': result})
             await self.valkey.set(payload.get('message_id'), json_data, ex=30)
+
+        elif command == 'remove_ignore_role':
+            result = await self.ts.remove_server_group(
+                payload.get('platform_id'), int(Config.TS3_EXCLUDED_ROLE_ID))
+            if result:
+                asyncio.create_task(self.ts.force_user_validation())
+            await self.valkey.set(payload.get('message_id'), json.dumps({'result': result}), ex=30)
 
         elif command == 'set_apex_channel':
             result = await self.ts.move_channel_apex(payload.get('channel_id'))

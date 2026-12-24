@@ -8,6 +8,8 @@ from app.utils.database import (
     DatabaseManager,
     get_ttt_season_reward_item_uuid,
     get_ttt_season_reward_key,
+    get_ttt_season_skin_unlockable_type,
+    parse_ttt_season_skin_unlockable_type,
 )
 from app.utils.security import admin_required, csrf_required, handle_errors
 from app.utils.steam import steamid64_to_steam2
@@ -245,45 +247,66 @@ def _move_platform_data(db, platform, source_uid, target_uid):
     _move_special_achievements(db, platform, source_uid, target_uid)
 
 
+def _escape_like(value):
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @admin_bp.route("/api/admin/players/search")
 @admin_required
 @handle_errors
 def search_players():
+    """Players matching a name or id, or the last active ones without a query."""
     q = request.args.get("q", "").strip()
-    if len(q) < 2:
-        return jsonify({"players": []})
+    conditions = []
+    params = []
+    order = ""
+    if q:
+        like = f"%{_escape_like(q)}%"
+        conditions.append("""(
+            u.name LIKE %s
+            OR CAST(u.steam_id AS CHAR) LIKE %s
+            OR u.discord_id LIKE %s
+            OR u.teamspeak_id LIKE %s
+            OR CAST(u.id AS CHAR) = %s
+        )""")
+        params += [like, like, like, like, q.lstrip("#")]
+        order = "CASE WHEN u.name = %s THEN 0 WHEN u.name LIKE %s THEN 1 ELSE 2 END,"
+    if request.args.get("filter") == "excluded":
+        conditions.append("COALESCE(u.ranking_disabled, 0) = 1")
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    if order:
+        params += [q, f"{_escape_like(q)}%"]
 
     db = DatabaseManager()
-    like = f"%{q}%"
-    db.cursor.execute("""
-        SELECT
-            id, steam_id, discord_id, teamspeak_id, COALESCE(name, 'Unknown'),
-            COALESCE(level, 1), COALESCE(division, 1),
-            COALESCE(ranking_disabled, 0)
-        FROM user
-        WHERE name LIKE %s
-           OR CAST(steam_id AS CHAR) LIKE %s
-           OR discord_id LIKE %s
-           OR teamspeak_id LIKE %s
-        ORDER BY
-            CASE WHEN name LIKE %s THEN 0 ELSE 1 END,
-            id DESC
-        LIMIT 20
-    """, (like, like, like, like, like))
-    rows = db.cursor.fetchall()
-    db.close()
+    try:
+        db.cursor.execute(f"""
+            SELECT
+                u.id, u.steam_id, u.discord_id, u.teamspeak_id,
+                COALESCE(u.name, 'Unknown'),
+                COALESCE(u.level, 1), COALESCE(u.division, 1),
+                COALESCE(u.ranking_disabled, 0),
+                COALESCE(d.total_time, 0) + COALESCE(t.total_time, 0),
+                NULLIF(GREATEST(
+                    COALESCE(d.last_update, TIMESTAMP('1970-01-02')),
+                    COALESCE(t.last_update, TIMESTAMP('1970-01-02'))
+                ), TIMESTAMP('1970-01-02')) AS last_seen
+            FROM user u
+            LEFT JOIN time d ON d.platform = 'discord' AND d.platform_uid = u.discord_id
+            LEFT JOIN time t ON t.platform = 'teamspeak' AND t.platform_uid = u.teamspeak_id
+            {where}
+            ORDER BY {order} last_seen DESC, u.id DESC
+            LIMIT 25
+        """, tuple(params))
+        rows = db.cursor.fetchall()
+    finally:
+        db.close()
 
     return jsonify({
         "players": [
             {
-                "id": row[0],
-                "steam_id": str(row[1]) if row[1] is not None else None,
-                "discord_id": str(row[2]) if row[2] is not None else None,
-                "teamspeak_id": str(row[3]) if row[3] is not None else None,
-                "name": row[4],
-                "level": row[5],
-                "division": row[6],
-                "ranking_disabled": bool(row[7]),
+                **_user_dict(row[:8]),
+                "total_time": int(row[8]),
+                "last_seen": row[9].isoformat() if row[9] else None,
             }
             for row in rows
         ]
@@ -405,6 +428,21 @@ def get_player_detail(user_id):
             for row in db.cursor.fetchall()
         ]
 
+    season_skins = []
+    if user[1] is not None:
+        db.cursor.execute("""
+            SELECT unlockable_type
+            FROM unlockables
+            WHERE platform = 'gameserver' AND steam_id = %s
+        """, (user[1],))
+        parsed = (
+            parse_ttt_season_skin_unlockable_type(row[0])
+            for row in db.cursor.fetchall()
+        )
+        season_skins = [
+            {"season": season, "tier": tier} for season, tier in filter(None, parsed)
+        ]
+
     db.close()
     return jsonify({
         "id": user[0],
@@ -432,6 +470,7 @@ def get_player_detail(user_id):
         "activity_heatmap": heatmap,
         "login_streaks": streaks,
         "special_achievements": special_achievements,
+        "season_skins": season_skins,
     })
 
 
@@ -909,6 +948,61 @@ def assign_ignore_role():
         db.close()
 
 
+@admin_bp.route("/api/admin/players/<int:user_id>/exclusion", methods=["POST"])
+@admin_required
+@csrf_required
+@handle_errors
+def set_ranking_exclusion(user_id):
+    """Take a player out of the ranking or bring them back, on all platforms.
+
+    The database decides who is shown, so the change also counts if a bot cannot
+    update its role. The failed platforms are reported back to the admin.
+    """
+    body = request.get_json(silent=True) or {}
+    excluded = body.get("excluded")
+    reason = (body.get("reason") or "").strip()
+    action = "ranking_include" if excluded is False else "ranking_exclude"
+    target_identifiers = {"user_id": user_id}
+
+    db = DatabaseManager()
+    try:
+        if not isinstance(excluded, bool):
+            return _admin_error(db, action, target_identifiers, {}, "excluded must be true or false")
+        if not reason:
+            return _admin_error(db, action, target_identifiers, {}, "reason is required")
+        user = _user_dict(_fetch_user_for_update(db, user_id))
+        if not user:
+            return _admin_error(db, action, target_identifiers, {}, "user not found", 404)
+        # Do not keep the row locked while waiting for the bots
+        db.conn.rollback()
+
+        failed_platforms = []
+        for platform in _linked_platforms(user):
+            response = valkey_manager.set_ignore_role(
+                platform, user[f"{platform}_id"], add=excluded, wait_seconds=10
+            )
+            if not response.get("ok"):
+                failed_platforms.append(platform)
+
+        db.cursor.execute("""
+            UPDATE user
+            SET ranking_disabled = %s,
+                ranking_disabled_at = IF(%s, CURRENT_TIMESTAMP, NULL),
+                ranking_disabled_reason = %s
+            WHERE id = %s
+        """, (excluded, excluded, reason[:255] if excluded else None, user_id))
+        summary = {"failed_platforms": failed_platforms, "reason": reason}
+        if not excluded:
+            summary["rank"] = _recalculate_user_rank(db, user_id)
+        _write_audit(db, action, target_identifiers, summary, "success")
+        return jsonify({"ok": True, "excluded": excluded, **summary})
+    except Exception:
+        db.conn.rollback()
+        raise
+    finally:
+        db.close()
+
+
 @admin_bp.route("/api/admin/ttt/season-skin", methods=["POST"])
 @admin_required
 @csrf_required
@@ -961,43 +1055,129 @@ def grant_ttt_season_skin():
             "response": grant_payload,
             "reason": reason,
         }, result_status)
+        if result_status == "success":
+            # Without this the profile would keep offering the skin to the player
+            db.cursor.execute("""
+                INSERT IGNORE INTO unlockables (steam_id, platform, unlockable_type)
+                VALUES (%s, 'gameserver', %s)
+            """, (steam_id64, get_ttt_season_skin_unlockable_type(season_number, tier)))
+            db.conn.commit()
         return jsonify(grant_payload), status_code
     finally:
         db.close()
+
+
+def _positive_int_arg(name, default=None):
+    try:
+        value = int(request.args.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _int_or_none(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _audit_names(db, entries):
+    """Current names by user id, and (user id, name) by SteamID."""
+    user_ids, steam_ids = set(), set()
+    for entry in entries:
+        target = entry["target_identifiers"]
+        user_ids.update(
+            str(target[key])
+            for key in ("user_id", "source_user_id", "target_user_id")
+            if target.get(key)
+        )
+        steam_ids.add(str(entry["admin_steam_id"]))
+        if target.get("steam_id64"):
+            steam_ids.add(str(target["steam_id64"]))
+    if not steam_ids:
+        return {}, {}
+
+    # An empty IN () is invalid SQL
+    id_list = sorted(user_ids) or [""]
+    steam_list = sorted(steam_ids)
+    db.cursor.execute(f"""
+        SELECT id, CAST(steam_id AS CHAR), name
+        FROM user
+        WHERE CAST(id AS CHAR) IN ({",".join(["%s"] * len(id_list))})
+           OR CAST(steam_id AS CHAR) IN ({",".join(["%s"] * len(steam_list))})
+    """, (*id_list, *steam_list))
+    rows = db.cursor.fetchall()
+    return (
+        {str(row[0]): row[2] for row in rows},
+        {str(row[1]): (row[0], row[2]) for row in rows if row[1]},
+    )
 
 
 @admin_bp.route("/api/admin/audit-log")
 @admin_required
 @handle_errors
 def audit_log():
-    try:
-        limit = int(request.args.get("limit", 5))
-    except (TypeError, ValueError):
-        limit = 5
-    limit = max(1, min(limit, 100))
-    db = DatabaseManager()
-    db.cursor.execute("""
-        SELECT
-            id, admin_steam_id, action, target_identifiers,
-            summary, result_status, created_at
-        FROM admin_audit_log
-        ORDER BY created_at DESC, id DESC
-        LIMIT %s
-    """, (limit + 1,))
-    rows = db.cursor.fetchall()
-    db.close()
+    """Newest entries first. `before` continues after an entry, `user_id` filters."""
+    limit = min(_positive_int_arg("limit", 5), 100)
+    before = _positive_int_arg("before")
+    user_id = _positive_int_arg("user_id")
+    conditions = []
+    params = []
+    if before:
+        conditions.append("id < %s")
+        params.append(before)
+    if user_id:
+        conditions.append("""(
+            JSON_VALUE(target_identifiers, '$.user_id') = %s
+            OR JSON_VALUE(target_identifiers, '$.source_user_id') = %s
+            OR JSON_VALUE(target_identifiers, '$.target_user_id') = %s
+            OR JSON_VALUE(target_identifiers, '$.steam_id64') = (
+                SELECT CAST(steam_id AS CHAR) FROM user WHERE id = %s
+            )
+        )""")
+        params += [str(user_id)] * 3 + [user_id]
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
-    has_more = len(rows) > limit
-    rows = rows[:limit]
-    entries = []
-    for row in rows:
-        entries.append({
-            "id": row[0],
-            "admin_steam_id": row[1],
-            "action": row[2],
-            "target_identifiers": json.loads(row[3]) if row[3] else {},
-            "summary": json.loads(row[4]) if row[4] else {},
-            "result_status": row[5],
-            "created_at": row[6].isoformat() if row[6] else None,
-        })
-    return jsonify({"entries": entries, "has_more": has_more})
+    db = DatabaseManager()
+    try:
+        db.cursor.execute(f"""
+            SELECT
+                id, admin_steam_id, action, target_identifiers,
+                summary, result_status, created_at
+            FROM admin_audit_log
+            {where}
+            ORDER BY id DESC
+            LIMIT %s
+        """, (*params, limit + 1))
+        rows = db.cursor.fetchall()
+        entries = [
+            {
+                "id": row[0],
+                "admin_steam_id": row[1],
+                "action": row[2],
+                "target_identifiers": json.loads(row[3]) if row[3] else {},
+                "summary": json.loads(row[4]) if row[4] else {},
+                "result_status": row[5],
+                "created_at": row[6].isoformat() if row[6] else None,
+            }
+            for row in rows[:limit]
+        ]
+        names, steam_names = _audit_names(db, entries)
+    finally:
+        db.close()
+
+    for entry in entries:
+        target = entry["target_identifiers"]
+        nobody = (None, None)
+        entry["admin_name"] = steam_names.get(str(entry["admin_steam_id"]), nobody)[1]
+        player_id = target.get("user_id") or target.get("source_user_id")
+        if player_id:
+            entry["player_id"] = _int_or_none(player_id)
+            entry["player_name"] = names.get(str(player_id))
+        else:
+            entry["player_id"], entry["player_name"] = steam_names.get(
+                str(target.get("steam_id64")), nobody
+            )
+        entry["target_name"] = names.get(str(target.get("target_user_id")))
+    return jsonify({"entries": entries, "has_more": len(rows) > limit})

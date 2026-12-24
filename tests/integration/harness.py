@@ -50,6 +50,11 @@ def open_database():
 
 
 TABLES_TO_CLEAR = (
+    "minecraft_account",
+    "game_vote_request",
+    "game_ballot",
+    "game_round",
+    "gameserver_state",
     "admin_audit_log",
     "unlockables",
     "special_achievements",
@@ -67,6 +72,7 @@ def reset_database(db):
     """Delete all rows so every test starts from a known-empty state."""
     for table in TABLES_TO_CLEAR:
         db.cursor.execute(f"DELETE FROM {table}")
+    db.cursor.execute("INSERT INTO gameserver_state (id) VALUES (1)")
     db.conn.commit()
 
 

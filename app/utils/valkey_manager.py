@@ -89,20 +89,20 @@ class ValkeyManager:
             
         return False
 
-    def set_ignore_role(self, platform: str, user_id):
-        """Assign the configured ranking ignore role/group to a platform user."""
+    def set_ignore_role(self, platform: str, user_id, add: bool = True, wait_seconds: int = 30):
+        """Add or remove the configured ranking ignore role/group of a platform user."""
         if platform not in ('discord', 'teamspeak'):
             return {"ok": False, "error": "invalid_platform"}
 
         message_id = f"{platform}:ignore_role:{user_id}:{int(time.time())}"
         self.publish_command(
             platform,
-            'add_ignore_role',
+            'add_ignore_role' if add else 'remove_ignore_role',
             platform_id=user_id,
             message_id=message_id
         )
 
-        for _ in range(30):
+        for _ in range(wait_seconds):
             result = self.valkey.get(message_id)
             if result:
                 self.valkey.delete(message_id)

@@ -1,12 +1,16 @@
 from flask import Blueprint, jsonify, request
 from app.utils.database import (
     DatabaseManager,
+    get_season_division_achievement_base,
     is_season_division_achievement_type,
     sum_ttt_achievement_levels,
 )
 from app.utils.security import limiter, handle_errors
 
 ranking_top_bp = Blueprint('ranking_top', __name__)
+
+TOP_DIVISION = 6
+TTT_RECORD_MIN_ROUNDS = 10
 
 @ranking_top_bp.route('/api/ranking/top', methods=['GET'])
 @handle_errors
@@ -228,9 +232,66 @@ def get_hall_of_fame():
         ORDER BY val DESC LIMIT 3
     """)
 
+    most_active_month = query_top3("""
+        SELECT u.id, COALESCE(u.name,'Unknown'), u.level, SUM(t.monthly_time) as val
+        FROM user u
+        INNER JOIN time t ON
+            (t.platform='discord' AND t.platform_uid=u.discord_id) OR
+            (t.platform='teamspeak' AND t.platform_uid=u.teamspeak_id)
+        WHERE COALESCE(u.ranking_disabled, 0) = 0
+        GROUP BY u.id, u.name, u.level
+        HAVING val > 0
+        ORDER BY val DESC LIMIT 3
+    """)
+
+    def query_time_of_day(category):
+        return query_top3(f"""
+            SELECT u.id, COALESCE(u.name,'Unknown'), u.level, SUM(ah.activity_minutes) as val
+            FROM user u
+            INNER JOIN activity_heatmap ah ON
+                (ah.platform='discord' AND ah.platform_uid=u.discord_id) OR
+                (ah.platform='teamspeak' AND ah.platform_uid=u.teamspeak_id)
+            WHERE COALESCE(u.ranking_disabled, 0) = 0
+                AND ah.time_category = '{category}'
+            GROUP BY u.id, u.name, u.level
+            HAVING val > 0
+            ORDER BY val DESC LIMIT 3
+        """)
+
+    def query_ttt(expression):
+        # One lucky round must not beat the regulars
+        return query_top3(f"""
+            SELECT u.id, COALESCE(u.name,'Unknown'), u.level, {expression} as val
+            FROM user u
+            INNER JOIN ttt_player_stats ttt ON ttt.steam_id = u.steam_id
+            WHERE COALESCE(u.ranking_disabled, 0) = 0
+                AND ttt.rounds_played >= {TTT_RECORD_MIN_ROUNDS}
+            HAVING val > 0
+            ORDER BY val DESC LIMIT 3
+        """)
+
+    night_owl = query_time_of_day('night')
+    early_bird = query_time_of_day('morning')
+    ttt_kills = query_ttt('ttt.kills')
+    ttt_wins = query_ttt('ttt.rounds_won')
+    ttt_traitor_wins = query_ttt('ttt.traitor_wins')
+    ttt_kd = query_ttt(
+        'CAST(ROUND(ttt.kills / GREATEST(ttt.deaths, 1), 2) AS DOUBLE)'
+    )
+
+    season_champions = _get_season_champions(db)
+
     db.close()
 
     return jsonify({
+        'most_active_month': most_active_month,
+        'night_owl': night_owl,
+        'early_bird': early_bird,
+        'ttt_kills': ttt_kills,
+        'ttt_wins': ttt_wins,
+        'ttt_traitor_wins': ttt_traitor_wins,
+        'ttt_kd': ttt_kd,
+        'season_champions': season_champions,
         'longest_streak': longest_streak,
         'most_logins': most_logins,
         'most_achievements': most_achievements,
@@ -238,3 +299,25 @@ def get_hall_of_fame():
         'oldest_member': oldest_member,
         'current_streak': current_streak
     })
+
+
+def _get_season_champions(db):
+    """Players who finished a past season in the highest division, newest season first."""
+    first_marker = get_season_division_achievement_base(1) + TOP_DIVISION
+    rows = db.execute_query("""
+        SELECT DISTINCT sa.achievement_type, u.id, COALESCE(u.name, 'Unknown') AS name, u.level
+        FROM special_achievements sa
+        INNER JOIN user u ON
+            (sa.platform = 'discord' AND sa.platform_id = u.discord_id) OR
+            (sa.platform = 'teamspeak' AND sa.platform_id = u.teamspeak_id)
+        WHERE COALESCE(u.ranking_disabled, 0) = 0
+            AND sa.achievement_type >= %s
+            AND MOD(sa.achievement_type, 10) = %s
+        ORDER BY sa.achievement_type DESC, u.level DESC, name
+    """, (first_marker, TOP_DIVISION)) or []
+
+    seasons = {}
+    for achievement_type, user_id, name, level in rows:
+        season = (achievement_type - first_marker) // 10 + 1
+        seasons.setdefault(season, []).append({'id': user_id, 'name': name, 'level': level})
+    return [{'season': season, 'players': players} for season, players in seasons.items()]

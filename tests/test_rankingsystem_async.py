@@ -97,6 +97,17 @@ class DiscordCommandDispatchTests(unittest.TestCase):
         rs.dc.time_tracker.remove_tracked_user.assert_called_once_with(123)
         self.assertEqual(json.loads(rs.valkey.sets["msg:3"][0]), {"result": True})
 
+    def test_remove_ignore_role_reports_result(self):
+        rs = make_system()
+        rs.dc = MagicMock()
+        rs.dc.remove_user_group = AsyncMock(return_value=True)
+
+        data = json.dumps({"command": "remove_ignore_role", "platform_id": "123", "message_id": "msg:4"})
+        asyncio.run(rs._handle_command("discord:commands", data))
+
+        rs.dc.remove_user_group.assert_awaited_once()
+        self.assertEqual(json.loads(rs.valkey.sets["msg:4"][0]), {"result": True})
+
     def test_send_verification_dispatches(self):
         rs = make_system()
         rs.dc = MagicMock()

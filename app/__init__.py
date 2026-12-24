@@ -22,7 +22,11 @@ from app.api.user.profile.moveshield.routes import user_profile_moveshield_bp
 from app.api.user.profile.skins.routes import user_profile_skins_bp
 from app.api.ranking.season.routes import ranking_season_bp
 from app.api.ranking.user.routes import ranking_user_bp
+from app.api.ranking.community.routes import ranking_community_bp
 from app.api.gameservers.routes import gameservers_bp
+from app.api.gameservers.community import community_server_bp
+from app.api.user.profile.minecraft.routes import user_profile_minecraft_bp
+from app.api.admin.community import admin_community_bp
 from app.api.admin.routes import admin_bp
 
 logging = RankingLogger(__name__).get_logger()
@@ -77,6 +81,7 @@ def create_app():
     app.register_blueprint(ranking_season_bp)
     app.register_blueprint(ranking_profile_bp)
     app.register_blueprint(ranking_user_bp)
+    app.register_blueprint(ranking_community_bp)
     app.register_blueprint(user_profile_verification_bp)
     app.register_blueprint(user_profile_channel_bp)
     app.register_blueprint(user_profile_moveshield_bp)
@@ -84,6 +89,9 @@ def create_app():
     app.register_blueprint(user_profile_channel_apex_bp)
     app.register_blueprint(user_profile_skins_bp)
     app.register_blueprint(gameservers_bp)
+    app.register_blueprint(community_server_bp)
+    app.register_blueprint(user_profile_minecraft_bp)
+    app.register_blueprint(admin_community_bp)
     app.register_blueprint(admin_bp)
 
 
