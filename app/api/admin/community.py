@@ -18,12 +18,18 @@ def _overview(db, state):
         ORDER BY m.name"""
     )
     accounts = db.cursor.fetchall()
+    saved = server.all_settings(db)
     return {
         **server.describe(db, state, None, now),
         "reported_at": server.iso(state["reported_at"]),
         "desired_game": state["desired_game"],
         "games": [
-            {"id": game["id"], "name": game["display_name"], "has_world": game["id"] in state["worlds"]}
+            {
+                "id": game["id"], "name": game["display_name"], "has_world": game["id"] in state["worlds"],
+                "has_settings": bool(game["settings"]),
+                "changed_settings": len(server.current_overrides(game, saved.get(game["id"]))),
+                "settings_status": server.settings_status(state, game["id"], saved.get(game["id"])),
+            }
             for game in state["catalog"]["games"]
         ],
         "minecraft_accounts": [
@@ -73,6 +79,91 @@ def set_game():
         server.wake_up(db, state, game_id, server.utc_now(), new_world=new_world)
         _write_audit(db, action, {}, {"before": before, "after": game_id}, "success")
         return _respond(db, state)
+    finally:
+        db.close()
+
+
+def _settings_answer(db, state, game, saved):
+    overrides = server.current_overrides(game, saved)
+    status = server.describe_server(state, server.utc_now())
+    body = {
+        "id": game["id"],
+        "name": game["display_name"],
+        "status": server.settings_status(state, game["id"], saved),
+        "running": bool(state["awake_since"]) and state["desired_game"] == game["id"],
+        "restarting": bool(saved and saved["restart_for"] == saved["version"]),
+        "players": status["players"],
+        "groups": [
+            {**group, "fields": [
+                {**field, "value": overrides.get(field["name"], field["default"])} for field in group["fields"]
+            ]}
+            for group in game["settings"]
+        ],
+    }
+    db.conn.commit()
+    return jsonify(body)
+
+
+@admin_community_bp.route("/api/admin/community-server/settings/<game_id>")
+@admin_required
+@handle_errors
+def game_settings(game_id):
+    db = DatabaseManager()
+    try:
+        state = server.advance(db)
+        game = server.find_game(state["catalog"], game_id)
+        if not game:
+            db.conn.commit()
+            return jsonify({"error": "Unbekanntes Spiel"}), 404
+        return _settings_answer(db, state, game, server.all_settings(db).get(game_id))
+    finally:
+        db.close()
+
+
+@admin_community_bp.route("/api/admin/community-server/settings/<game_id>", methods=["POST"])
+@admin_required
+@csrf_required
+@handle_errors
+def change_game_settings(game_id):
+    """Change single values; null goes back to the default. On request the game restarts for them."""
+    payload = request.get_json(silent=True) or {}
+    values, restart = payload.get("values"), payload.get("restart") is True
+    if not isinstance(values, dict):
+        return jsonify({"error": "Ungültige Eingabe"}), 400
+    action = "community_settings"
+    target = {"game": game_id[:64], "name": None}
+    db = DatabaseManager()
+    try:
+        state = server.advance(db)
+        game = server.find_game(state["catalog"], game_id)
+        if not game:
+            return _admin_error(db, action, target, {}, "Unbekanntes Spiel", 404)
+        target["name"] = game["display_name"]
+        if restart and not (state["awake_since"] and state["desired_game"] == game_id):
+            return _admin_error(db, action, target, {}, "Dieses Spiel läuft gerade nicht", 409)
+        fields = server.game_fields(game)
+        saved = server.all_settings(db).get(game_id)
+        overrides = server.current_overrides(game, saved)
+        changes = {}
+        for name, value in values.items():
+            field = fields.get(name)
+            if not field or value is not None and not server.allowed_value(field, value):
+                label = field["label"] if field else str(name)[:64]
+                return _admin_error(db, action, target, {}, f"Ungültiger Wert für {label}")
+            before, after = overrides.get(name, field["default"]), field["default"] if value is None else value
+            if before != after:
+                changes[field["label"]] = [server.value_text(field, before), server.value_text(field, after)]
+            if after == field["default"]:
+                overrides.pop(name, None)
+            else:
+                overrides[name] = after
+        if changes:
+            saved = server.save_settings(db, state, game, saved, overrides)
+        if restart and saved:
+            server.restart_for_settings(db, game_id, saved)
+        if changes or restart:
+            _write_audit(db, action, target, {"changes": changes, "restart": restart}, "success")
+        return _settings_answer(db, state, game, saved)
     finally:
         db.close()
 

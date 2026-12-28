@@ -142,6 +142,15 @@ def agent_power():
         db.close()
 
 
+def _settings_in_use(entry):
+    spent = entry.get("spent")
+    return {
+        "used": int(entry.get("used") or 0),
+        "failed": int(entry.get("failed") or 0) or None,
+        "spent": {"id": str(spent["id"])[:32], "values": dict(spent["values"])} if spent else None,
+    }
+
+
 @community_server_bp.route("/api/gameservers/agent/sync", methods=["POST"])
 @handle_errors
 def agent_sync():
@@ -152,35 +161,51 @@ def agent_sync():
 
     payload = request.get_json(silent=True) or {}
     try:
-        catalog = server.clean_catalog(payload["catalog"])
+        # Not in every report, because it is long and rarely changes.
+        catalog = server.clean_catalog(payload["catalog"]) if "catalog" in payload else None
         players = max(0, int(payload.get("players") or 0))
-        worlds = [str(game) for game in payload.get("worlds") or [] if server.find_game(catalog, game)]
+        slots = max(0, int(payload.get("slots") or 0)) or None
+        settings = {str(game): _settings_in_use(entry) for game, entry in (payload.get("settings") or {}).items()}
         online = sorted({str(uuid.UUID(player)) for player in payload.get("online") or []})[:200]
     except (AttributeError, KeyError, TypeError, ValueError):
         return jsonify({"error": "Invalid report"}), 400
-    active = payload.get("active")
-    active = active if server.find_game(catalog, active) else None
     password = payload.get("password")
 
     now = server.utc_now()
     db = DatabaseManager()
     try:
         before = server.lock_state(db)
+        catalog = catalog or before["catalog"]
+        active = payload.get("active")
+        active = active if server.find_game(catalog, active) else None
+        worlds = [str(game) for game in payload.get("worlds") or [] if server.find_game(catalog, game)]
         db.cursor.execute(
             """UPDATE gameserver_state
             SET catalog = %s, active_game = %s, desired_game = COALESCE(desired_game, %s),
                 running = %s, players = %s, online = %s, join_password = %s, reported_at = %s,
-                quiet_since = %s, worlds = %s
+                quiet_since = %s, worlds = %s, settings_report = %s, slots = %s
             WHERE id = 1""",
             (
                 json.dumps(catalog), active, active, bool(payload.get("running")), players, json.dumps(online),
                 str(password)[:64] if password else None, now,
                 now if players or not before["quiet_since"] else before["quiet_since"], json.dumps(worlds),
+                json.dumps(settings), slots,
             ),
         )
         state = server.advance(db, now)
+        server.report_refusals(db, state, before["settings_report"])
+        server.clear_spent(db, state, before["settings_report"])
         wanted = state["desired_game"] if state["awake_since"] else None
+        saved = server.all_settings(db)
         body = {
+            "settings": {
+                game["id"]: {
+                    "version": saved[game["id"]]["version"],
+                    "values": server.current_overrides(game, saved[game["id"]]),
+                }
+                for game in state["catalog"]["games"] if game["id"] in saved
+            },
+            "restart_for": saved[wanted]["restart_for"] if wanted in saved else None,
             "game": wanted if server.find_game(catalog, wanted) else None,
             "new_world": state["new_world"] if state["awake_since"] else None,
             "whitelist": server.whitelist(db),

@@ -51,6 +51,7 @@ def open_database():
 
 TABLES_TO_CLEAR = (
     "minecraft_account",
+    "gameserver_settings",
     "game_vote_request",
     "game_ballot",
     "game_round",
