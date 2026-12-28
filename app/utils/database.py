@@ -552,6 +552,24 @@ class DatabaseManager:
                     new_world VARCHAR(32) NULL
                 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
             """)
+            self.cursor.execute("""
+                ALTER TABLE gameserver_state
+                -- Per game which saved settings it runs with or refused, and how many may play.
+                ADD COLUMN IF NOT EXISTS settings_report JSON NULL,
+                ADD COLUMN IF NOT EXISTS slots INT NULL
+            """)
+            self.cursor.execute("""
+                CREATE TABLE IF NOT EXISTS gameserver_settings (
+                    game_id VARCHAR(64) NOT NULL PRIMARY KEY,
+                    -- Goes up with every change; the VM answers with it.
+                    version INT NOT NULL,
+                    -- The version a running game should restart for. A restart without a
+                    -- change gets a version of its own.
+                    restart_for INT NULL,
+                    -- Only what differs from the defaults of the catalogue.
+                    overrides JSON NOT NULL
+                ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+            """)
             # This runs for every connection, and the insert would wait for whoever
             # has the row locked, so only insert it when it is missing.
             self.cursor.execute("SELECT 1 FROM gameserver_state WHERE id = 1")

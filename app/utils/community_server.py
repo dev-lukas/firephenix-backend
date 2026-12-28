@@ -7,6 +7,7 @@ is called on every request, so no scheduler is needed.
 """
 
 import json
+import math
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -15,7 +16,7 @@ from app.config import Config
 STATE_COLUMNS = (
     "catalog", "active_game", "desired_game", "running", "players", "online",
     "join_password", "reported_at", "quiet_since", "awake_since", "chosen_at",
-    "worlds", "new_world",
+    "worlds", "new_world", "settings_report", "slots",
 )
 # Ballot entries of the question whether to go on in the saved world.
 KEEP_WORLD, NEW_WORLD = "world:keep", "world:new"
@@ -55,10 +56,59 @@ def clean_catalog(raw):
             "join": _text(game.get("join"), 1000),
             "access": _text(game.get("access"), 32),
             "port": int(game.get("port") or 0) or None,
+            "settings": clean_settings(game.get("settings") or []),
         })
     if not games or any(not game["id"] or not game["display_name"] for game in games):
         raise ValueError("invalid catalog")
     return {"groups": groups, "games": games}
+
+
+def clean_settings(groups):
+    """The form for admins, as admin.yml in the catalogue describes it."""
+    return [{
+        "title": _text(group["title"], 100),
+        "fields": [clean_field(field) for field in group["fields"]],
+    } for group in groups]
+
+
+def clean_field(raw):
+    field = {
+        "name": _text(raw["name"], 64), "label": _text(raw["label"], 100), "type": raw["type"],
+        "hint": _text(raw.get("hint"), 300), "unit": _text(raw.get("unit"), 32),
+        "new_world": raw.get("new_world") is True, "admin_only": raw.get("admin_only") is True,
+        "default": raw["default"],
+    }
+    if raw["type"] == "choice":
+        field["choices"] = [
+            {"value": choice["value"], "label": _text(choice["label"], 100)} for choice in raw["choices"]
+        ]
+    elif raw["type"] == "number":
+        field |= {key: raw[key] for key in ("min", "max", "step")}
+    elif raw["type"] == "text":
+        field["max_length"] = int(raw["max_length"])
+    if not allowed_value(field, raw["default"]):
+        raise ValueError(f"invalid setting {field['name']}")
+    return field
+
+
+def allowed_value(field, value):
+    """The same check as on the VM (render.py in the catalogue)."""
+    if field["type"] == "switch":
+        return isinstance(value, bool)
+    if field["type"] == "choice":
+        return any(type(choice["value"]) is type(value) and choice["value"] == value for choice in field["choices"])
+    if field["type"] == "text":
+        return isinstance(value, str) and len(value) <= field["max_length"] and value.isprintable() and "$" not in value
+    if field["type"] != "number":
+        return False
+    whole = all(isinstance(field[key], int) for key in ("min", "max", "step"))
+    return (type(value) in ((int,) if whole else (int, float)) and math.isfinite(value)
+            and field["min"] <= value <= field["max"])
+
+
+def value_text(field, value):
+    """A dropdown's value as admins know it, everything else as it is."""
+    return next((choice["label"] for choice in field.get("choices") or [] if choice["value"] == value), value)
 
 
 def find_game(catalog, game_id):
@@ -96,9 +146,13 @@ def lock_state(db):
     )
     state = dict(zip(STATE_COLUMNS, db.cursor.fetchone()))
     state["catalog"] = json.loads(state["catalog"]) if state["catalog"] else {"groups": {}, "games": []}
+    for game in state["catalog"]["games"]:
+        # Not there in a catalogue stored before admins could change settings.
+        game.setdefault("settings", [])
     state["running"] = bool(state["running"])
     state["online"] = json.loads(state["online"]) if state["online"] else []
     state["worlds"] = json.loads(state["worlds"]) if state["worlds"] else []
+    state["settings_report"] = json.loads(state["settings_report"]) if state["settings_report"] else {}
     return state
 
 
@@ -270,6 +324,108 @@ def advance(db, now=None):
     return state
 
 
+# -- game settings -----------------------------------------------------------
+#
+# The catalogue has the defaults, admins override single values. The VM gets the
+# overrides with every report and applies them at the next start of the game.
+
+def game_fields(game):
+    return {field["name"]: field for group in game["settings"] for field in group["fields"]}
+
+
+def all_settings(db):
+    db.cursor.execute("SELECT game_id, version, restart_for, overrides FROM gameserver_settings")
+    return {
+        row[0]: {"version": row[1], "restart_for": row[2], "overrides": json.loads(row[3])}
+        for row in db.cursor.fetchall()
+    }
+
+
+def current_overrides(game, saved):
+    """The saved values that still fit the catalogue and differ from its default."""
+    fields = game_fields(game)
+    return {
+        name: value for name, value in (saved["overrides"] if saved else {}).items()
+        if name in fields and allowed_value(fields[name], value) and value != fields[name]["default"]
+    }
+
+
+def settings_status(state, game_id, saved):
+    """default, active, waiting for the next start, or refused by the game."""
+    if not saved:
+        return "default"
+    report = state["settings_report"].get(game_id) or {}
+    if report.get("failed") == saved["version"]:
+        return "failed"
+    return "active" if report.get("used") == saved["version"] else "waiting"
+
+
+def save_settings(db, state, game, saved, overrides):
+    """Store the overrides under a new version, which the caller gets back."""
+    report = state["settings_report"].get(game["id"]) or {}
+    # Also above what the VM knows, in case this database is older than the VM's files.
+    version = max(saved["version"] if saved else 0, report.get("used") or 0, report.get("failed") or 0) + 1
+    saved = {"version": version, "restart_for": saved["restart_for"] if saved else None, "overrides": overrides}
+    db.cursor.execute(
+        """INSERT INTO gameserver_settings (game_id, version, overrides) VALUES (%s, %s, %s)
+        ON DUPLICATE KEY UPDATE version = VALUES(version), overrides = VALUES(overrides)""",
+        (game["id"], version, json.dumps(overrides)),
+    )
+    return saved
+
+
+def restart_status(state, game_id, saved):
+    """Whether an ordered restart is under way or did not bring the game back."""
+    if settings_status(state, game_id, saved) != "waiting" or saved["restart_for"] != saved["version"]:
+        return None
+    report = state["settings_report"].get(game_id) or {}
+    return "failed" if report.get("gave_up") == saved["version"] else "running"
+
+
+def order_restart(db, state, game, saved):
+    """Restart the running game with its saved settings, which the caller gets back."""
+    game_id = game["id"]
+    if restart_status(state, game_id, saved) == "running":
+        return saved
+    if settings_status(state, game_id, saved) != "waiting" or saved["restart_for"] == saved["version"]:
+        saved = save_settings(db, state, game, saved, current_overrides(game, saved))
+    saved["restart_for"] = saved["version"]
+    db.cursor.execute("UPDATE gameserver_settings SET restart_for = version WHERE game_id = %s", (game_id,))
+    return saved
+
+
+def report_refusals(db, state, before):
+    """Log it for admins when a game did not start with its new settings."""
+    for game_id, entry in state["settings_report"].items():
+        game = find_game(state["catalog"], game_id)
+        if game and entry["failed"] and entry["failed"] != (before.get(game_id) or {}).get("failed"):
+            db.cursor.execute(
+                """INSERT INTO admin_audit_log
+                    (admin_steam_id, action, target_identifiers, summary, result_status)
+                VALUES ('server', 'community_settings_refused', %s, %s, 'failed')""",
+                (json.dumps({"game": game_id, "name": game["display_name"]}),
+                 json.dumps({"error": "Es läuft mit den vorherigen Einstellungen weiter."})),
+            )
+
+
+def clear_spent(db, state, before):
+    """A seed made its world, so the next new world is random again. The version stays,
+    because nothing changes for the running game."""
+    saved = None
+    for game_id, entry in state["settings_report"].items():
+        spent = entry["spent"]
+        if not spent or spent["id"] == ((before.get(game_id) or {}).get("spent") or {}).get("id"):
+            continue
+        saved = saved or all_settings(db)
+        overrides = saved[game_id]["overrides"] if game_id in saved else {}
+        # Unless an admin already entered another one for the world after that.
+        left = {name: value for name, value in overrides.items() if spent["values"].get(name) != value}
+        if left != overrides:
+            db.cursor.execute(
+                "UPDATE gameserver_settings SET overrides = %s WHERE game_id = %s", (json.dumps(left), game_id)
+            )
+
+
 # -- people ------------------------------------------------------------------
 
 def is_member(db, steam_id):
@@ -409,8 +565,9 @@ def describe_vote(db, state):
 
 def describe_server(state, now):
     awake = state["awake_since"]
+    online = is_online(state, now)
     # What an unreachable VM reported last may be a game from before it slept.
-    active = find_game(state["catalog"], state["active_game"]) if is_online(state, now) else None
+    active = find_game(state["catalog"], state["active_game"]) if online else None
     desired = find_game(state["catalog"], state["desired_game"])
     switching = bool(active and desired and active != desired)
     game = active or desired
@@ -424,7 +581,11 @@ def describe_server(state, now):
         status = "offline"
     return {
         "status": status,
-        "game": game,
+        "game": {
+            **{key: value for key, value in game.items() if key != "settings"},
+            # Admins can change the slots, and the VM knows what is in use.
+            "players": state["slots"] if status == "online" and state["slots"] else game["players"],
+        } if game else None,
         "next_game": desired["display_name"] if switching else None,
         "players": state["players"] if status == "online" else 0,
         "address": Config.COMMUNITY_SERVER_HOST + (f":{game['port']}" if game and game.get("port") else ""),

@@ -23,6 +23,7 @@ skip_unless_integration = unittest.skipUnless(
 )
 
 ADMIN_STEAM_ID = "76561198000000001"
+MODERATOR_STEAM_ID = "76561198000000002"
 
 
 def create_test_app():
@@ -51,6 +52,7 @@ def open_database():
 
 TABLES_TO_CLEAR = (
     "minecraft_account",
+    "gameserver_settings",
     "game_vote_request",
     "game_ballot",
     "game_round",
@@ -133,6 +135,15 @@ def admin_session(client, monkeypatched_config=None):
     if ADMIN_STEAM_ID not in Config.ADMIN_STEAM_IDS:
         Config.ADMIN_STEAM_IDS.append(ADMIN_STEAM_ID)
     return login(client, ADMIN_STEAM_ID)
+
+
+def moderator_session(client):
+    from app.config import Config
+
+    for ids, steam_id in ((Config.ADMIN_STEAM_IDS, ADMIN_STEAM_ID), (Config.MODERATOR_STEAM_IDS, MODERATOR_STEAM_ID)):
+        if steam_id not in ids:
+            ids.append(steam_id)
+    return login(client, MODERATOR_STEAM_ID)
 
 
 class FakeGameServerResponder:

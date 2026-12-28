@@ -39,6 +39,7 @@ class Config:
     ADMIN_STEAM_IDS = parse_admin_steam_ids(
         os.getenv("admin_steam_ids", os.getenv("ADMIN_STEAM_IDS", ""))
     )
+    MODERATOR_STEAM_IDS = parse_admin_steam_ids(os.getenv("MODERATOR_STEAM_IDS", ""))
     # Discord
     DISCORD_TOKEN=os.getenv("DISCORD_TOKEN")
     DISCORD_EXCLUDED_ROLE_ID="12312312312"

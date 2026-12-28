@@ -56,6 +56,20 @@ class GameServerStatusTests(IntegrationTestCase):
             responder.stop()
         self.assertEqual(response.status_code, 200)
         self.assertEqual(responder.received[0]["command"], "restart")
+        entry = self.client.get("/api/admin/audit-log").get_json()["entries"][0]
+        self.assertEqual((entry["action"], entry["result_status"]), ("ttt_restart", "success"))
+
+    def test_moderators_may_only_restart(self):
+        headers = harness.moderator_session(self.client)
+        responder = FakeGameServerResponder(response={"ok": True}).start()
+        try:
+            codes = [
+                self.client.post(f"/api/gameservers/ttt/{command}", headers=headers).status_code
+                for command in ("restart", "start", "stop")
+            ]
+        finally:
+            responder.stop()
+        self.assertEqual(codes, [200, 403, 403])
 
 
 @skip_unless_integration

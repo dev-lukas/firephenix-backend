@@ -11,7 +11,7 @@ from app.utils.database import (
     get_ttt_season_skin_unlockable_type,
     parse_ttt_season_skin_unlockable_type,
 )
-from app.utils.security import admin_required, csrf_required, handle_errors
+from app.utils.security import admin_required, csrf_required, handle_errors, is_protected, team_required
 from app.utils.steam import steamid64_to_steam2
 from app.utils.valkey_manager import ValkeyManager
 
@@ -95,6 +95,8 @@ def _fetch_active_admin_target(db, user_id, platform=None):
     user = _user_dict(_fetch_user_for_update(db, user_id))
     if not user:
         return None, None, "user not found", 404
+    if is_protected(user["steam_id"]):
+        return user, None, "team accounts are protected", 403
     if user["ranking_disabled"]:
         return user, None, "ranking-disabled users cannot be edited", 400
     linked_platforms = _linked_platforms(user)
@@ -252,7 +254,7 @@ def _escape_like(value):
 
 
 @admin_bp.route("/api/admin/players/search")
-@admin_required
+@team_required
 @handle_errors
 def search_players():
     """Players matching a name or id, or the last active ones without a query."""
@@ -314,7 +316,7 @@ def search_players():
 
 
 @admin_bp.route("/api/admin/special-achievements")
-@admin_required
+@team_required
 @handle_errors
 def special_achievements_catalog():
     return jsonify({
@@ -330,7 +332,7 @@ def special_achievements_catalog():
 
 
 @admin_bp.route("/api/admin/players/<int:user_id>")
-@admin_required
+@team_required
 @handle_errors
 def get_player_detail(user_id):
     db = DatabaseManager()
@@ -449,6 +451,7 @@ def get_player_detail(user_id):
         "steam_id": str(user[1]) if user[1] is not None else None,
         "discord_id": discord_id,
         "teamspeak_id": teamspeak_id,
+        "protected": is_protected(user[1]),
         "name": user[4],
         "level": user[5],
         "division": user[6],
@@ -475,7 +478,7 @@ def get_player_detail(user_id):
 
 
 @admin_bp.route("/api/admin/players/<int:user_id>/time", methods=["POST"])
-@admin_required
+@team_required
 @csrf_required
 @handle_errors
 def update_player_time(user_id):
@@ -570,7 +573,7 @@ def update_player_time(user_id):
 
 
 @admin_bp.route("/api/admin/players/<int:user_id>/join-date", methods=["POST"])
-@admin_required
+@team_required
 @csrf_required
 @handle_errors
 def update_player_join_date(user_id):
@@ -686,7 +689,7 @@ def _special_achievement_request(action):
 
 
 @admin_bp.route("/api/admin/special-achievements/grant", methods=["POST"])
-@admin_required
+@team_required
 @csrf_required
 @handle_errors
 def grant_special_achievement():
@@ -694,7 +697,7 @@ def grant_special_achievement():
 
 
 @admin_bp.route("/api/admin/special-achievements/revoke", methods=["POST"])
-@admin_required
+@team_required
 @csrf_required
 @handle_errors
 def revoke_special_achievement():
@@ -949,7 +952,7 @@ def assign_ignore_role():
 
 
 @admin_bp.route("/api/admin/players/<int:user_id>/exclusion", methods=["POST"])
-@admin_required
+@team_required
 @csrf_required
 @handle_errors
 def set_ranking_exclusion(user_id):
@@ -973,6 +976,8 @@ def set_ranking_exclusion(user_id):
         user = _user_dict(_fetch_user_for_update(db, user_id))
         if not user:
             return _admin_error(db, action, target_identifiers, {}, "user not found", 404)
+        if is_protected(user["steam_id"]):
+            return _admin_error(db, action, target_identifiers, {}, "team accounts are protected", 403)
         # Do not keep the row locked while waiting for the bots
         db.conn.rollback()
 
@@ -1115,7 +1120,7 @@ def _audit_names(db, entries):
 
 
 @admin_bp.route("/api/admin/audit-log")
-@admin_required
+@team_required
 @handle_errors
 def audit_log():
     """Newest entries first. `before` continues after an entry, `user_id` filters."""

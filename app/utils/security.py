@@ -60,16 +60,32 @@ def login_required(f):
         return f(*args, **kwargs)
     return decorated_function
 
-def admin_required(f):
+def is_admin():
+    return str(session.get('steam_id')) in Config.ADMIN_STEAM_IDS
+
+def is_moderator():
+    return not is_admin() and str(session.get('steam_id')) in Config.MODERATOR_STEAM_IDS
+
+def is_protected(steam_id):
+    """Moderators change neither their own account nor those of the team."""
+    return not is_admin() and str(steam_id) in (*Config.ADMIN_STEAM_IDS, *Config.MODERATOR_STEAM_IDS)
+
+def _role_required(f, allowed):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        steam_id = session.get('steam_id')
-        if not steam_id:
+        if not session.get('steam_id'):
             return jsonify({'error': 'Unauthorized'}), 401
-        if str(steam_id) not in Config.ADMIN_STEAM_IDS:
+        if not allowed():
             return jsonify({'error': 'Forbidden'}), 403
         return f(*args, **kwargs)
     return decorated_function
+
+def admin_required(f):
+    return _role_required(f, is_admin)
+
+def team_required(f):
+    """For admins and moderators."""
+    return _role_required(f, lambda: is_admin() or is_moderator())
 
 def generate_csrf_token() -> str:
     token = secrets.token_urlsafe(32)
