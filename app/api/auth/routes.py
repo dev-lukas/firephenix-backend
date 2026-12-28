@@ -5,7 +5,9 @@ import re
 import secrets
 from urllib.parse import urlencode
 from app.config import Config
-from app.utils.security import csrf_required, generate_csrf_token, limiter, handle_errors
+from app.utils.security import (
+    csrf_required, generate_csrf_token, handle_errors, is_admin, is_moderator, limiter,
+)
 
 auth_bp = Blueprint('/api/auth', __name__)
 
@@ -101,7 +103,8 @@ def check_auth():
         'authenticated': 'steam_id' in session,
         'steam_id': session.get('steam_id'),
         'csrf_token': session.get('csrf_token') if 'steam_id' in session else None,
-        'is_admin': str(session.get('steam_id')) in Config.ADMIN_STEAM_IDS if 'steam_id' in session else False
+        'is_admin': is_admin(),
+        'is_moderator': is_moderator(),
     })
 
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"

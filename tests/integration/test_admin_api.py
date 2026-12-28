@@ -4,6 +4,8 @@ import json
 import unittest
 from unittest.mock import patch
 
+from app.api.admin import routes as admin_routes
+
 from . import harness
 from .harness import (
     IntegrationTestCase,
@@ -319,3 +321,63 @@ class AdminSkinAndLogTests(IntegrationTestCase):
             ],
             [],
         )
+
+
+@skip_unless_integration
+class ModeratorTests(IntegrationTestCase):
+    def setUp(self):
+        super().setUp()
+        self.headers = harness.moderator_session(self.client)
+        self.ids = {}
+        for name, steam_id in (("Boss", harness.ADMIN_STEAM_ID), ("Mod", harness.MODERATOR_STEAM_ID),
+                               ("Player", "76561198000000009")):
+            self.ids[name] = seed_user(self.db, steam_id=steam_id, teamspeak_id=f"uid-{name}", name=name)
+
+    def post(self, path, **body):
+        return self.client.post(f"/api/admin/{path}", json={"reason": "test", **body}, headers=self.headers)
+
+    def changes(self, name):
+        """Every change moderators may make, on one player."""
+        player = self.ids[name]
+        achievement = {"user_id": player, "platform": "teamspeak", "achievement_type": 1}
+        with patch.object(admin_routes.valkey_manager, "set_ignore_role", return_value={"ok": True}):
+            return [response.status_code for response in (
+                self.post(f"players/{player}/time", platform="teamspeak", total_time=60, season_time=30),
+                self.post(f"players/{player}/join-date", created_at="2020-01-01"),
+                self.post("special-achievements/grant", **achievement),
+                self.post("special-achievements/revoke", **achievement),
+                self.post(f"players/{player}/exclusion", excluded=True),
+                self.post(f"players/{player}/exclusion", excluded=False),
+            )]
+
+    def test_the_login_check_knows_the_role(self):
+        body = self.client.get("/api/auth/check").get_json()
+        self.assertEqual((body["is_admin"], body["is_moderator"]), (False, True))
+        harness.admin_session(self.client)
+        body = self.client.get("/api/auth/check").get_json()
+        self.assertEqual((body["is_admin"], body["is_moderator"]), (True, False))
+
+    def test_they_change_players_but_not_the_team(self):
+        self.assertEqual(self.changes("Player"), [200] * 6)
+        self.assertEqual(self.changes("Mod"), [403] * 6)
+        self.assertEqual(self.changes("Boss"), [403] * 6)
+        protected = {
+            name: self.client.get(f"/api/admin/players/{player}").get_json()["protected"]
+            for name, player in self.ids.items()
+        }
+        self.assertEqual(protected, {"Boss": True, "Mod": True, "Player": False})
+        self.assertEqual(self.client.get("/api/admin/audit-log").status_code, 200)
+
+    def test_admins_still_change_the_team(self):
+        self.headers = harness.admin_session(self.client)
+        self.assertEqual(self.changes("Mod"), [200] * 6)
+
+    def test_what_cannot_be_undone_is_for_admins(self):
+        player, other = self.ids["Player"], self.ids["Mod"]
+        for path, body in (
+            ("ranking/transfer", {"source_user_id": player, "target_user_id": other, "platforms": ["teamspeak"]}),
+            ("steam/unlink", {"user_id": player, "platform": "teamspeak"}),
+            ("ranking/ignore-role", {"user_id": player, "platform": "teamspeak"}),
+            ("ttt/season-skin", {"steam_id64": "76561198000000009", "season": 1, "tier": 3}),
+        ):
+            self.assertEqual(self.post(path, **body).status_code, 403, path)

@@ -48,6 +48,7 @@ SECRET_KEY=                       # randomized cookie secret
 SITE_URL=https://firephenix.de
 CORS_ORIGINS=https://firephenix.de  # comma-separated allowed browser origins
 ADMIN_STEAM_IDS=                  # comma-separated steamID64s with admin API access
+MODERATOR_STEAM_IDS=              # the same for moderators, who may do less
 
 # Database (MariaDB, database name "firephenix")
 DB_HOST=127.0.0.1

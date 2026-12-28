@@ -147,6 +147,7 @@ def _settings_in_use(entry):
     return {
         "used": int(entry.get("used") or 0),
         "failed": int(entry.get("failed") or 0) or None,
+        "gave_up": int(entry.get("gave_up") or 0) or None,
         "spent": {"id": str(spent["id"])[:32], "values": dict(spent["values"])} if spent else None,
     }
 

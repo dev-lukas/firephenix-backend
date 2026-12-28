@@ -782,7 +782,8 @@ class AdminTests(CommunityServerCase):
 
 FIELDS = [
     {"title": "Spiel", "fields": [
-        {"name": "players", "label": "Plätze", "type": "number", "default": 16, "min": 1, "max": 32, "step": 1},
+        {"name": "players", "label": "Plätze", "type": "number", "default": 16, "min": 1, "max": 32, "step": 1,
+         "admin_only": True},
         {"name": "RATE", "label": "Rate", "type": "number", "default": 1, "min": 0.5, "max": 3, "step": 0.1},
         {"name": "PVP", "label": "PvP", "type": "switch", "default": True},
     ]},
@@ -807,7 +808,8 @@ class SettingsTests(CommunityServerCase):
         self.headers = harness.admin_session(self.client)
 
     def report(self, used=0, failed=None, **extra):
-        settings = {"terraria": {"used": used, "failed": failed, "spent": extra.pop("spent", None)}}
+        settings = {"terraria": {"used": used, "failed": failed, "spent": extra.pop("spent", None),
+                                 "gave_up": extra.pop("gave_up", None)}}
         response = self.sync(active="terraria", catalog=self.catalog, settings=settings, **extra)
         self.assertEqual(response.status_code, 200)
         return response.get_json()
@@ -880,6 +882,76 @@ class SettingsTests(CommunityServerCase):
         entries = self.client.get("/api/admin/audit-log").get_json()["entries"]
         self.assertEqual([entry["summary"] for entry in entries if entry["action"] == "community_settings"],
                          [{"changes": {"Rate": [1, 2], "Größe": ["Mittel", "Klein"]}, "restart": False}])
+
+    def test_moderators_change_all_but_the_locked_settings(self):
+        self.change(players=20)
+        self.headers = harness.moderator_session(self.client)
+        body = self.change(restart=True, RATE=2).get_json()
+        locked = {field["name"]: field["locked"] for group in body["groups"] for field in group["fields"]}
+        self.assertEqual([name for name in locked if locked[name]], ["players"])
+        self.assertTrue(body["restarting"])
+        self.assertEqual(self.change(RATE=3, players=32).status_code, 403)
+        self.assertEqual(self.change(players=None).status_code, 403)
+        self.assertEqual((self.values()["players"], self.values()["RATE"]), (20, 2))
+
+    def test_moderators_restart_the_running_game(self):
+        url = "/api/admin/community-server"
+        self.headers = harness.moderator_session(self.client)
+
+        def restart():
+            response = self.client.post(f"{url}/restart", headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            return next(game["restart"] for game in response.get_json()["games"] if game["id"] == "terraria")
+
+        self.assertEqual(restart(), "running")
+        # A second click changes nothing.
+        restart()
+        answer = self.report()
+        self.assertEqual((answer["restart_for"], answer["settings"]["terraria"]), (1, {"version": 1, "values": {}}))
+        self.report(used=1)
+        game, = [game for game in self.client.get(url).get_json()["games"] if game["id"] == "terraria"]
+        self.assertEqual((game["restart"], game["settings_status"]), (None, "active"))
+        # What is saved comes along, and after a failure it can be ordered again.
+        self.change(RATE=2)
+        restart()
+        self.assertEqual(self.report(used=1, gave_up=2)["restart_for"], 2)
+        game, = [game for game in self.client.get(url).get_json()["games"] if game["id"] == "terraria"]
+        self.assertEqual(game["restart"], "failed")
+        self.assertEqual(restart(), "running")
+        answer = self.report(used=1, gave_up=2)
+        self.assertEqual((answer["restart_for"], answer["settings"]["terraria"]["values"]), (3, {"RATE": 2}))
+        entries = self.client.get("/api/admin/audit-log").get_json()["entries"]
+        self.assertEqual((entries[0]["action"], entries[0]["target_identifiers"]["name"]), ("community_restart", "Terraria"))
+
+    def test_a_sleeping_server_is_not_restarted(self):
+        self.client.post("/api/admin/community-server/power", json={"on": False}, headers=self.headers)
+        response = self.client.post("/api/admin/community-server/restart", headers=self.headers)
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(self.is_on())
+
+    def test_moderators_do_not_control_the_server(self):
+        headers = harness.moderator_session(self.client)
+        base = "/api/admin/community-server"
+        self.assertEqual(self.client.get(base).status_code, 200)
+        for path, body in (("game", {"game": "terraria"}), ("game", {"game": "terraria", "new_world": True}),
+                           ("power", {"on": False}), ("vote", {"action": "start"})):
+            self.assertEqual(self.client.post(f"{base}/{path}", json=body, headers=headers).status_code, 403)
+
+    def test_moderators_manage_minecraft_accounts_but_not_those_of_the_team(self):
+        headers = harness.moderator_session(self.client)
+        ids = (harness.ADMIN_STEAM_ID, harness.MODERATOR_STEAM_ID, "76561198000000009")
+        for number, steam_id in enumerate(ids):
+            self.db.cursor.execute(
+                "INSERT INTO minecraft_account (steam_id, uuid, name, created_at) VALUES (%s, %s, %s, NOW())",
+                (steam_id, f"uuid-{number}", f"Name{number}"),
+            )
+        self.db.conn.commit()
+        codes = [
+            self.client.post("/api/admin/community-server/minecraft", headers=headers,
+                             json={"action": "block", "steam_id": steam_id}).status_code
+            for steam_id in ids
+        ]
+        self.assertEqual(codes, [403, 403, 200])
 
     def test_a_refused_start_is_logged_once(self):
         def refusals():

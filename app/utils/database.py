@@ -563,7 +563,8 @@ class DatabaseManager:
                     game_id VARCHAR(64) NOT NULL PRIMARY KEY,
                     -- Goes up with every change; the VM answers with it.
                     version INT NOT NULL,
-                    -- The version a running game should restart for.
+                    -- The version a running game should restart for. A restart without a
+                    -- change gets a version of its own.
                     restart_for INT NULL,
                     -- Only what differs from the defaults of the catalogue.
                     overrides JSON NOT NULL

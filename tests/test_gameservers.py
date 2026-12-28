@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 
 from flask import Flask, jsonify
 
@@ -211,6 +212,10 @@ class GameServerRouteTests(unittest.TestCase):
                 return {"ok": True, "server": server_id, "command": command}, 200
 
         gameserver_routes.valkey_manager = StubManager()
+        for name in ("DatabaseManager", "_write_audit"):
+            patcher = patch.object(gameserver_routes, name)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
         gameserver_routes.query_source_server = lambda host, port, timeout_seconds=2: {
             "ok": True,
             "status": "online",
@@ -284,6 +289,7 @@ class GameServerRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["command"], "restart")
         self.assertEqual(gameserver_routes.valkey_manager.calls[0][3]["timeout_seconds"], 240)
+        self.assertEqual(self._write_audit.call_args.args[1:], ("ttt_restart", {}, {}, "success"))
 
     def test_start_and_stop_dispatch_commands_with_long_timeout(self):
         for command in ("start", "stop"):

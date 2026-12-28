@@ -1,6 +1,8 @@
 from flask import Blueprint, jsonify
 
-from app.utils.security import admin_required, csrf_required, handle_errors
+from app.api.admin.routes import _write_audit
+from app.utils.database import DatabaseManager
+from app.utils.security import admin_required, csrf_required, handle_errors, team_required
 from app.config import Config
 from app.utils.source_server import (
     SourceServerQueryError,
@@ -26,6 +28,14 @@ def run_ttt_command(command: str):
         command,
         timeout_seconds=TTT_COMMAND_TIMEOUT_SECONDS.get(command, 3),
     )
+    ok = status_code == 200
+    db = DatabaseManager()
+    try:
+        _write_audit(
+            db, f'ttt_{command}', {}, {} if ok else {'error': payload.get('error')}, 'success' if ok else 'failed'
+        )
+    finally:
+        db.close()
     return jsonify(payload), status_code
 
 
@@ -65,7 +75,7 @@ def ttt_status():
 
 
 @gameservers_bp.route('/api/gameservers/ttt/restart', methods=['POST'])
-@admin_required
+@team_required
 @csrf_required
 @handle_errors
 def ttt_restart():

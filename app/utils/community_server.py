@@ -75,7 +75,8 @@ def clean_field(raw):
     field = {
         "name": _text(raw["name"], 64), "label": _text(raw["label"], 100), "type": raw["type"],
         "hint": _text(raw.get("hint"), 300), "unit": _text(raw.get("unit"), 32),
-        "new_world": raw.get("new_world") is True, "default": raw["default"],
+        "new_world": raw.get("new_world") is True, "admin_only": raw.get("admin_only") is True,
+        "default": raw["default"],
     }
     if raw["type"] == "choice":
         field["choices"] = [
@@ -373,9 +374,24 @@ def save_settings(db, state, game, saved, overrides):
     return saved
 
 
-def restart_for_settings(db, game_id, saved):
+def restart_status(state, game_id, saved):
+    """Whether an ordered restart is under way or did not bring the game back."""
+    if settings_status(state, game_id, saved) != "waiting" or saved["restart_for"] != saved["version"]:
+        return None
+    report = state["settings_report"].get(game_id) or {}
+    return "failed" if report.get("gave_up") == saved["version"] else "running"
+
+
+def order_restart(db, state, game, saved):
+    """Restart the running game with its saved settings, which the caller gets back."""
+    game_id = game["id"]
+    if restart_status(state, game_id, saved) == "running":
+        return saved
+    if settings_status(state, game_id, saved) != "waiting" or saved["restart_for"] == saved["version"]:
+        saved = save_settings(db, state, game, saved, current_overrides(game, saved))
     saved["restart_for"] = saved["version"]
     db.cursor.execute("UPDATE gameserver_settings SET restart_for = version WHERE game_id = %s", (game_id,))
+    return saved
 
 
 def report_refusals(db, state, before):
